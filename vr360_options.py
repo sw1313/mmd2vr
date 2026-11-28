@@ -12,6 +12,8 @@ DEFAULT_VIEW_ZOOM = 1.0
 LTX_DEFAULT_MODE = "VR180 110°"
 LTX_DEFAULT_CURVATURE = 100
 LTX_DEFAULT_FPS = 24
+LTX_DEFAULT_WINDOW_FRAMES = 121
+LTX_DEFAULT_OPENING_FRAMES = 153
 VIEW_ZOOM_RANGE = (1.0, 1.25)
 LTX_FRONT_WIDTH = 768
 SYFE_UNION = "syfe-union-step05000.safetensors"
@@ -27,6 +29,8 @@ CHOICES = {
     "outpaint_checkpoint": CHECKPOINTS,
     "sampler": ["euler_ancestral", "euler", "heun"],
     "window_frames": [9, 17, 33, 49, 65, 89, 121],
+    "opening_window_frames": [9, 17, 33, 49, 65, 89, 121, 153],
+    "generation_order": ["自动", "正序", "倒序"],
     "depth_size": [280, 392, 518],
     "vae_tile": [256, 384, 512, 640],
     "offload_streams": [2, 4],
@@ -56,7 +60,9 @@ CONTROLS = {
     "sampler": ("采样器", "euler_ancestral", None, None, None),
     "steps": ("扩画采样步数", 8, 2, 32, 1),
     "cfg": ("提示词引导（CFG）", 1.0, 1, 3, 0.1),
-    "window_frames": ("单次生成窗口上限（帧）", 121, None, None, None),
+    "window_frames": ("后续生成窗口上限（帧）", LTX_DEFAULT_WINDOW_FRAMES, None, None, None),
+    "opening_window_frames": ("同镜头首窗口上限（帧）", LTX_DEFAULT_OPENING_FRAMES, None, None, None),
+    "generation_order": ("首窗口引导顺序", "自动", None, None, None),
     "window_overlap": ("长镜头窗口重叠（帧）", 8, 0, 32, 1),
     "split_shots": ("自动按镜头切分", True, None, None, None),
     "seed_per_shot": ("按镜头递增种子", True, None, None, None),
@@ -83,6 +89,7 @@ CONTROLS = {
     "source_mask_enabled": ("使用原片有效区域参考掩码", True, None, None, None),
     "source_mask_inside": ("原片有效区域权重", 1.0, 0, 1, 0.05),
     "source_mask_outside": ("原片以外区域权重", 0.10, 0, 1, 0.05),
+    "portrait_enabled": ("局部脸参考", True, None, None, None),
     "source_attention": ("原片参考注意力强度", 1.0, 0, 1, 0.05),
     "detector_cuda": ("使用 GPU 检测人物", True, None, None, None),
     "offload_streams": ("模型权重传输流数", 2, None, None, None),
@@ -168,10 +175,10 @@ def available_model_choices():
 
 LTX_ONLY = {
     "outpaint_checkpoint", "outpaint_weight", "prompt", "sampler", "steps", "cfg",
-    "window_frames", "window_overlap", "vae_tiled", "vae_tile", "source_strength",
+    "window_frames", "opening_window_frames", "generation_order", "window_overlap", "vae_tiled", "vae_tile", "source_strength",
     "source_attention", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
     "depth_attention", "depth_size", "depth_smoothing", "protect_actors", "depth_margin",
-    "depth_feather", "joint_audio",
+    "depth_feather", "joint_audio", "portrait_enabled",
     "front_only",
 }
 
@@ -192,7 +199,7 @@ CUSTOM_FEATURES = {
     },
     "source_mask": {
         "source_mask_enabled": False, "source_mask_inside": 1.0, "source_mask_outside": 0.0,
-        "source_attention": 1.0,
+        "source_attention": 1.0, "portrait_enabled": False,
     },
     "vae_tiling": {"vae_tiled": False, "vae_tile": 512},
     "joint_audio": {"joint_audio": False},
@@ -322,6 +329,8 @@ GROUPS = {
         "sampler",
         "steps",
         "cfg",
+        "generation_order",
+        "opening_window_frames",
         "window_frames",
         "window_overlap",
         "split_shots",
@@ -332,7 +341,7 @@ GROUPS = {
     ),
     "原片参考与掩码": (
         "source_strength", "source_attention", "source_mask_enabled",
-        "source_mask_inside", "source_mask_outside",
+        "source_mask_inside", "source_mask_outside", "portrait_enabled",
     ),
     "生成前外围背景延续": (
         "guide_extension_enabled", "guide_extension_width", "guide_extension_margin",
@@ -400,7 +409,9 @@ CONTROL_INFO = {
     "sampler": "选择每一步更新画面的算法。更换算法后，即使种子相同，外围也可能改变。",
     "steps": "每个窗口的去噪迭代次数。增加步数通常延长推理时间，可能改变外围细节。",
     "cfg": "控制生成时对提示词的偏重。高于 1 会加强文本引导，可能改变原片场景的延续。",
-    "window_frames": "长镜头分窗口推理。较大的窗口一次能参考更长的动作，也需要更多显存。",
+    "window_frames": "后续窗口的帧数上限。121 帧在 24 fps 时约 5 秒。关闭自动切分时，整段使用这一上限。",
+    "opening_window_frames": "每个镜头的首窗口可参考的帧数。153 帧在 24 fps 时约 6.4 秒。短镜头按实际长度处理，需启用自动按镜头切分。",
+    "generation_order": "自动仅在开头人物上身被裁切、首窗口后段有清楚的头肩参考时使用倒序。也可强制首窗口正序或倒序。需启用自动按镜头切分，后续窗口和成片按正序处理。",
     "window_overlap": "相邻窗口共用的生成帧数。增加重叠可延长衔接过渡，也会重复计算更多帧。",
     "split_shots": "检测画面切换并从新镜头重新生成外围，减少上一个镜头的布景混入。",
     "seed_per_shot": "按镜头编号给起始种子加一。关闭时每个镜头使用同一个起始种子。",
@@ -410,6 +421,7 @@ CONTROL_INFO = {
     "source_attention": "调节生成时对原帧引导的整体注意力，与有效区和外围的局部权重配合使用。",
     "source_mask_enabled": "按原片覆盖范围给视觉参考分配权重，可帮助外围延续原场景。最终合成仍会贴回原片中心。",
     "source_mask_inside": "开启参考掩码时生效。提高此值会保留更多对原片有效区域的参考，黑色物体也属于有效区。",
+    "portrait_enabled": "单人镜头脸部出框时，自动从可靠的原片姿态和后续画面取样，只引导画外脸部。需要自动切分和原片参考掩码。多人、朝向不明或缺少 DWPose 时自动跳过。",
     "source_mask_outside": "开启参考掩码时生效。调低会弱化对原片外填充区域的参考，也会弱化该处已有的舞台参考。",
     "union_enabled": "加载 Union 控制 LoRA，使扩画可以使用外围深度条件。关闭后跳过这条引导。",
     "union_variant": "官方 Union 的参考图宽高各缩为 0.5×，SyFe 使用 1.0×。所选模型在同一遍扩画采样中生效。",
@@ -462,13 +474,27 @@ LTX_DEFAULTS = {
     "generation_fps": LTX_DEFAULT_FPS,
     **{name: CONTROLS[name][1] for name in (
         "steps", "front_only", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
-        "depth_attention",
+        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled",
     )},
 }
 
 
+def rife_model_dir():
+    models = os.getenv("NUNIF_HOME")
+    default = Path(models) / "rife" if models else Path(__file__).resolve().parent / ".runtime/models/rife"
+    return Path(os.getenv("MMD_RIFE_HOME") or default)
+
+
+def rife_available():
+    path = rife_model_dir()
+    return (path / "rife49.pth").is_file() and (path / "rife_arch.py").is_file()
+
+
 def style_options(values, manifest=None):
     values = dict(values)
+    rife_enabled = values.pop("rife_enabled", False)
+    if type(rife_enabled) is not bool:
+        raise ValueError("RIFE 画外插帧须为布尔值")
     selection = values.pop("outpaint_model", "ltx2")
     if not isinstance(selection, str):
         raise ValueError("无效的扩画模型")
@@ -530,8 +556,13 @@ def style_options(values, manifest=None):
             value = type(default)(value)
         result[key] = value
     if (result.get("h3_overlap", 0) >= result.get("h3_window", 1)
-            or result.get("window_overlap", 0) >= result.get("window_frames", 1)):
+            or result.get("window_overlap", 0) >= result.get("window_frames", 1)
+            or (result.get("split_shots") and result.get("window_overlap", 0) >= result.get("opening_window_frames", 1))):
         raise ValueError("窗口重叠帧数必须小于窗口上限")
+    if rife_enabled and backend == "ltx25" and manifest is None and result.get("union_variant") == "syfe":
+        if not rife_available():
+            raise ValueError("本服务缺少 RIFE 4.9 权重或配套实现")
+        result["rife_enabled"] = True
     if manifest:
         result["custom_model"] = {"id": selection, **manifest}
     if result.get("union_variant") == "syfe" and (not manifest or result["union_enabled"]):
@@ -549,6 +580,6 @@ H3_INFO = {
     "h3_steps": CONTROL_INFO["steps"], "h3_cfg": CONTROL_INFO["cfg"],
     "h3_prompt": "描述希望向外围延续的动作、材质和光照。",
     "h3_negative": "描述希望避免的错误。CFG 大于 1 时生效。",
-    "h3_sampler": CONTROL_INFO["sampler"], "h3_window": CONTROL_INFO["window_frames"],
+    "h3_sampler": CONTROL_INFO["sampler"], "h3_window": "单次生成窗口的帧数上限。短镜头按实际长度处理。",
     "h3_overlap": CONTROL_INFO["window_overlap"],
 }

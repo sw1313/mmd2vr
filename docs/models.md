@@ -19,6 +19,7 @@ Docker worker 会安装项目使用的 ComfyUI 提交。Windows 可另行准备�
 | `loras/360vroutpaint_v2_step09000.safetensors` | 默认全景扩画。可另放 step07000 并在网页选择。 |
 | `loras/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors` | 官方 Union，供 LTX 快速档使用。 |
 | `detectors/person.onnx` | 人物检测。输入 `images` 为动态批次 RGB NCHW，640×640，范围 0–1。输出形状为 `[batch, 5, anchors]`，5 个通道为中心 xy、宽高、人物分数。 |
+- 局部脸参考使用 [DWPose ONNX](https://huggingface.co/yzd-v/DWPose/blob/main/dw-ll_ucoco_384.onnx)，放在 LTX 扩画权重目录的 `detectors/dwpose.onnx`。缺少权重时跳过脸部引导。
 
 外围深度引导使用 iw3 缓存下的 `checkpoints/video_depth_anything_vits.pth`，并读取同一 hub 目录下的 Video Depth Anything iw3 代码。可先使用 iw3 的 Video Depth Anything Small 模型初始化其缓存。[全景扩画权重](https://huggingface.co/TheBurgstall/VR-360-Outpaint-LTX2.3-IC-LoRA) · [官方 Union](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control)
 
@@ -59,6 +60,17 @@ python tools/extract_h3_union_table.py models/h3/fl-union-table.npy
 ```
 
 H3 使用同一个人物检测器路径 `vr360-a/detectors/person.onnx`。快速档可以只配置普通 NVFP4、VAE 和编码器。
+
+## 可选的 RIFE 4.9 画外插帧
+
+安装下列两个文件后，使用内置 LTX‑2.5「质量档」参数的新任务会启用 RIFE 画外插帧，「快速档」沿用线性补帧。RIFE 用于减少画外快速运动的重影，原片帧率沿用现有流程。
+
+把文件放到模型目录的 `rife/` 子目录，或设置 `MMD_RIFE_HOME` 直接指定该目录。容器默认读取 `/models/rife`。
+
+| 文件 | SHA‑256 |
+| --- | --- |
+| [rife_arch.py](https://raw.githubusercontent.com/Fannovel16/ComfyUI-Frame-Interpolation/26545cc2dd95bc3d27f056016300673bdeee78f5/vfi_models/rife/rife_arch.py) | `1cb6a4ef8f38b12cbfc260df4f8656a92e5c89f0e764b8f2339beb411147311c` |
+| [rife49.pth](https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife49.pth) | `e55fd00f3cc184e3c65961f4bb827a9da022e78eed36b055242c0ac30000d533` |
 
 ## 导入自己的外围扩画模型
 

@@ -148,7 +148,7 @@ def load_depth():
     return model.eval().cuda()
 
 
-def write_depth(tmp, uid, frames, people, fps, geom, model, opts):
+def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=False):
     from stage_vr360 import writer, LOSSLESS
 
     rgb = np.stack([cv.cvtColor(im, cv.COLOR_BGR2RGB) for im in frames])
@@ -200,7 +200,9 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts):
             clearance = cv.distanceTransform(1 - edge, cv.DIST_L2, 5)
             gate = gate * np.clip((clearance - 55) / 64, 0, 1)
         masks.append(gate.reshape(20, 32, 40, 32).min(axis=(1, 3)))
-    # The video VAE packs the first frame separately, then groups of eight.
+    # Pack attention weights in the temporal order that the video VAE sees.
+    if reverse:
+        masks.reverse()
     gate = [masks[0]]
     for k in range(1, len(masks), 8):
         gate.extend([np.min(masks[k : k + 8], axis=0)] * len(masks[k : k + 8]))
@@ -209,7 +211,9 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts):
     weights = np.stack(gate)[:, :, left // 32:(left + width) // 32]
     np.save(tmp / (uid + "-mask.npy"), weights.astype("float32"))
     with writer(tmp / (uid + "-depth.mkv"), width, 640, fps, LOSSLESS) as stream:
-        for i, dep in enumerate(depth):
+        indices = range(len(depth) - 1, -1, -1) if reverse else range(len(depth))
+        for i in indices:
+            dep = depth[i]
             radius = opts["depth_smoothing"]
             v = np.median(fits[max(0, i - radius) : i + radius + 1], axis=0)
             surface = np.clip(np.maximum(v[3], rays @ v[:3]), 0, 1)

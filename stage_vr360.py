@@ -24,9 +24,10 @@ from stage_context import is_cut, projection
 import stage_model
 from vr360_guides import BackgroundExtension, choose
 from vr360_rim import SmoothRim
+from vr360_order import has_late_reference, opening_order, reverse_guide
 from vr360_options import DEFAULT_PROMPT, LTX25_ASSETS, LTX25_AUDIO_VAE, LTX_FRONT_WIDTH, ltx25_available, ltx25_path
 from vr360_options import (
-    CUSTOM_ASSET_DIRS, custom_model_files, gguf_loader_path, model_file_versions, syfe_union_path,
+    CUSTOM_ASSET_DIRS, LTX_DEFAULT_WINDOW_FRAMES, custom_model_files, gguf_loader_path, model_file_versions, syfe_union_path,
 )
 from vr360_finish import ExteriorFinish
 from vr360_union import People, add_guide, load_depth, write_depth
@@ -187,12 +188,17 @@ def small_clip(work, split_shots=True):
     return path, size, edges + [i]
 
 
-def write_source_mask(path, geom, frames, options):
+def source_weights(geom, options):
     coverage = cv.resize((~geom.invalid).astype("f"), (40, 20), interpolation=cv.INTER_AREA)
     inside, outside = options["source_mask_inside"], options["source_mask_outside"]
     weights = outside + (inside - outside) * coverage
     if options.get("front_only"):
         weights = weights[:, 8:32]
+    return weights
+
+
+def write_source_mask(path, geom, frames, options):
+    weights = source_weights(geom, options)
     np.save(path, np.broadcast_to(weights, (frames, *weights.shape)))
 
 
@@ -314,7 +320,10 @@ def windows(first, stop, rate, fps, opts):
     total = math.ceil((stop - first) * fps / rate)
     start = 0
     while start < total:
-        end = min(start + opts.get("window_frames", 121), total)
+        limit = opts.get("window_frames", LTX_DEFAULT_WINDOW_FRAMES)
+        if start == 0 and opts.get("outpaint_model") != "h3" and opts.get("split_shots", True):
+            limit = opts.get("opening_window_frames", limit)
+        end = min(start + limit, total)
         count = max(9, 1 + 8 * math.ceil((end - start - 1) / 8))
         if opts.get("outpaint_model") == "h3":
             count = end - start
@@ -339,13 +348,22 @@ def source_frames(cap, ids):
         yield frame
 
 
-def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=()):
+def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portrait=None):
     depth = opts.get("union_enabled") and opts.get("depth_enabled", True)
     extend = opts.get("guide_extension_enabled", False)
     palette = opts.get("palette_enabled")
-    if not (depth or palette or (extend and len(matched_shots) < len(edges) - 1)):
+    detectors = Path(model_dirs()["loras"]).parent / "detectors"
+    direction_pose = portrait
+    if direction_pose is None and opening_order(opts, 0) == "自动":
+        pose_path = detectors / "dwpose.onnx"
+        if pose_path.is_file() and (detectors / "person.onnx").is_file():
+            from vr360_portrait import Planner
+            direction_pose = Planner(pose_path, None, 0, None, rate)
+        else:
+            print("VR360 自动引导：缺少人物或姿态检测权重，使用正序", flush=True)
+    if not (direction_pose or portrait or depth or palette or (extend and len(matched_shots) < len(edges) - 1)):
         return
-    detector = People(Path(model_dirs()["loras"]).parent / "detectors/person.onnx", opts.get("detector_cuda", False))
+    detector = People(detectors / "person.onnx", opts.get("detector_cuda", False))
     model = load_depth() if depth else None
     fps = opts["generation_fps"]
     with capture(path) as cap:
@@ -353,22 +371,52 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=()):
             needs_background = extend and shot not in matched_shots
             previous_boxes = {}
             for start, _, ids in windows(first, stop, rate, fps, opts):
-                if not (depth or needs_background or (palette and start == 0)):
+                needs_boxes = depth or needs_background or (palette and start == 0)
+                order = opening_order(opts, start)
+                detect_order = direction_pose is not None and order == "自动"
+                if not (needs_boxes or portrait or detect_order):
                     break
                 uid = f"shot-{shot}-{start}"
                 frames = list(source_frames(cap,ids))
-                boxes = []
-                window_boxes = {}
-                for frame_id, frame in zip(ids, frames, strict=True):
-                    if frame_id not in previous_boxes:
-                        previous_boxes[frame_id] = detector.boxes(frame, opts["person_threshold"])
-                    window_boxes[frame_id] = previous_boxes[frame_id]
-                    boxes.append(window_boxes[frame_id])
-                previous_boxes = window_boxes
+                boxes = None
+                if needs_boxes:
+                    boxes = []
+                    window_boxes = {}
+                    for frame_id, frame in zip(ids, frames, strict=True):
+                        if frame_id not in previous_boxes:
+                            previous_boxes[frame_id] = detector.boxes(frame, opts["person_threshold"])
+                        window_boxes[frame_id] = previous_boxes[frame_id]
+                        boxes.append(window_boxes[frame_id])
+                    previous_boxes = window_boxes
+                reverse = order == "倒序"
+                if detect_order:
+                    def people_at(i):
+                        return boxes[i] if boxes is not None else detector.boxes(frames[i], opts["person_threshold"])
+
+                    try:
+                        reverse = has_late_reference(
+                            frames, ids, people_at,
+                            lambda frame_id, frame, box: direction_pose.observe(frame_id, frame, box, detector),
+                        )
+                    except Exception as error:
+                        print(f"VR360 自动引导不可用，使用正序：{error}", flush=True)
+                        direction_pose = None
+                    if reverse:
+                        (tmp / (uid + "-reverse")).touch()
+                if portrait:
+                    try:
+                        guide = portrait.plan(frames, ids, boxes, detector, fps)
+                    except Exception as error:
+                        # An optional pose provider must not interrupt the established expand path.
+                        portrait = None
+                        print(f"VR360 局部脸参考不可用，跳过：{error}", flush=True)
+                    else:
+                        if guide:
+                            guide.save(tmp / (uid + "-portrait.npz"))
                 if needs_background or (palette and start == 0):
                     (tmp / (uid + "-people.json")).write_text(json.dumps(boxes))
                 if model is not None:
-                    write_depth(tmp, uid, frames, boxes, fps, geom, model, opts)
+                    write_depth(tmp, uid, frames, boxes, fps, geom, model, opts, reverse=reverse)
                 print(f"VR360 外围条件 {uid}", flush=True)
     if model is not None:
         import torch
@@ -383,9 +431,22 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     fps = opts["generation_fps"]
     uid = f"shot-{shot}-{start}"
     guide = tmp / (uid + ".mkv")
+    order = opening_order(opts, start)
+    reverse = order == "倒序" or (order == "自动" and (tmp / (uid + "-reverse")).is_file())
+    if start == 0 and opts.get("split_shots", True) and "generation_order" in opts:
+        print(f"VR360 首窗口 {uid} · {'倒序' if reverse else '正序'} · {len(ids)} 帧", flush=True)
     source = []
     width = LTX_FRONT_WIDTH if opts.get("front_only") else 1280
     left = (1280 - width) // 2
+    portrait_path = tmp / (uid + "-portrait.npz")
+    portrait = None
+    painted = 0
+    if portrait_path.is_file():
+        from vr360_portrait import Guidance
+        portrait = Guidance.load(portrait_path)
+        weights = source_weights(geom, opts)
+        portrait_weights = np.broadcast_to(weights, (len(ids), *weights.shape)).copy()
+        portrait_path.unlink()
     extend = opts.get("guide_extension_enabled", False) and warp is None
     if extend:
         if geom.background_extension is None:
@@ -401,10 +462,17 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
             elif extend:
                 nearby = [box for adjacent in boxes[max(0, i-1):i+2] for box in adjacent]
                 geom.background_extension.apply(image, frame, nearby)
+            if portrait:
+                painted += portrait.apply(image, geom, target, portrait_weights[i])
             enc.write(image[:, left:left + width].tobytes())
             source.append(geom.project(frame))
-    if opts.get("source_mask_enabled"):
+    if portrait:
+        np.save(tmp / (uid + "-source.npy"), portrait_weights[::-1] if reverse else portrait_weights)
+        print(f"VR360 局部脸参考 {uid} · {painted} 帧", flush=True)
+    elif opts.get("source_mask_enabled"):
         write_source_mask(tmp / (uid + "-source.npy"), geom, len(ids), opts)
+    if reverse:
+        reverse_guide(guide, LOSSLESS)
     files = infer(instance, tmp, guide, uid, len(ids), fps, opts["seed"] + (shot if opts.get("seed_per_shot",True) else 0), opts["outpaint_checkpoint"], opts)
     if opts.get("source_mask_enabled"):
         (tmp / (uid + "-source.npy")).unlink()
@@ -412,7 +480,7 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     if opts.get("union_enabled") and opts.get("depth_enabled", True):
         (tmp / (uid + "-depth.mkv")).unlink()
         (tmp / (uid + "-mask.npy")).unlink()
-    return files, source
+    return (files[::-1] if reverse else files), source
 
 
 def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts):
@@ -430,7 +498,7 @@ def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts):
 
 
 def render_shot(
-    instance, tmp, cap, out, geom, rim, warp, shot, first, stop, rate, opts, prepared=None
+    instance, tmp, cap, out, geom, rim, warp, shot, first, stop, rate, opts, prepared=None, *, temporal=None
 ):
     fps = opts["generation_fps"]
     total = math.ceil((stop - first) * fps / rate)
@@ -473,7 +541,10 @@ def render_shot(
             )
             if k + start in previous:
                 alpha = (k + 1) / (overlap + 1)
-                bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
+                if temporal is None:
+                    bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
+                else:
+                    bg = temporal.overlap(previous[k + start], bg, alpha)
             bgs.append(bg)
             file.unlink()
         previous = {
@@ -495,7 +566,10 @@ def render_shot(
             hi = min(count - 1, bisect.bisect_right(ids, index))
             lo = max(0, hi - 1)
             t = np.clip((index - ids[lo]) / max(1, ids[hi] - ids[lo]), 0, 1)
-            bg = cv.addWeighted(bgs[lo], 1 - t, bgs[hi], t, 0)
+            if temporal is None:
+                bg = cv.addWeighted(bgs[lo], 1 - t, bgs[hi], t, 0)
+            else:
+                bg = temporal.between(bgs[lo], bgs[hi], t, (shot, start, lo, hi))
             ref = geom.project(read(cap))
             bg[~geom.outer] = ref[~geom.outer]
             if rim:
@@ -509,7 +583,7 @@ def render_shot(
             break
 
 
-def render(work, key, eye, angle, rate):
+def render(work, key, eye, angle, rate, *, temporal_mode="original"):
     from vr360_stereo import finish
 
     with engine.db() as db:
@@ -574,6 +648,16 @@ def render(work, key, eye, angle, rate):
     geom = Geometry(
         *size, angle, spec.get("curvature", 0), spec.get("keep_center", False)
     )
+    temporal = None
+    if opts.get("rife_enabled") and ltx25 and not manifest:
+        from vr360_rife import RifeExteriorTemporal
+        temporal = RifeExteriorTemporal(geom.outer)
+        print("RIFE 4.9 · 画外运动区域补帧", flush=True)
+    elif temporal_mode != "original":
+        from vr360_temporal import ExteriorTemporal
+        if h3:
+            raise ValueError("Exterior temporal benchmark only supports LTX")
+        temporal = ExteriorTemporal(geom.outer, temporal_mode)
     if h3:
         geom.fisheye = vr360_h3.Fisheye(geom, angle, opts["h3_size"])
     warps = (
@@ -585,7 +669,20 @@ def render(work, key, eye, angle, rate):
     mono = work / "vr360-mono.mkv"
     with tempfile.TemporaryDirectory(dir=work) as temp:
         tmp = Path(temp)
-        prepare_controls(path, tmp, geom, edges, rate, opts, warps)
+        portrait = None
+        if (not h3 and opts.get("portrait_enabled") and opts.get("source_mask_enabled")
+                and opts.get("split_shots", True)):
+            from vr360_portrait import Planner
+            model = Path(model_dirs()["loras"]).parent / "detectors/dwpose.onnx"
+            if model.is_file():
+                portrait = Planner(model, engine.source(spec["rel"]), spec["start"], size, rate)
+            else:
+                print("VR360 局部脸参考：未安装 detectors/dwpose.onnx，跳过", flush=True)
+        if portrait:
+            prepare_controls(path, tmp, geom, edges, rate, opts, warps, portrait)
+        else:
+            prepare_controls(path, tmp, geom, edges, rate, opts, warps)
+        del portrait
         controls_ready = time.perf_counter()
         with (
             stage_model.server(tmp, model_dirs=directories, vr360=True, offload_streams=opts.get("offload_streams"),
@@ -610,7 +707,7 @@ def render(work, key, eye, angle, rate):
                     stop,
                     rate,
                     opts,
-                    prepared,
+                    prepared, temporal=temporal,
                 )
     mono_ready = time.perf_counter()
     finish(work, mono, geom, edges, rate, opts)

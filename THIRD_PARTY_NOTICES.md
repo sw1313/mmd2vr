@@ -5,4 +5,6 @@
 - [MiniMax H3 Audio T8](https://github.com/T8mars/comfyui-minimax-h3-audio-T8) 的扩画规划和解码代码用于同目录下的 `video_outpaint_plan.py` 与 `video_outpaint_decode.py`。保留 [GPL-3.0-or-later 声明](comfy_nodes/h3_nodes/LICENSE-T8)及同目录完整 GPLv3 文本。
 - [nunif / iw3](https://github.com/nagadomi/nunif)、[ComfyUI](https://github.com/Comfy-Org/ComfyUI)、[ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) 及模型组件从各上游获取。模型来源见[模型配置](docs/models.md)。
 
+- 可选的 RIFE 4.9 插帧使用 [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) 及 [ComfyUI-Frame-Interpolation](https://github.com/Fannovel16/ComfyUI-Frame-Interpolation) 提供的实现和权重。文件由用户按[模型配置](docs/models.md#可选的-rife-49-画外插帧)获取。
+
 上述许可证适用于各自的第三方组件。项目自有代码目前未指定统一许可证。

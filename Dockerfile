@@ -1,7 +1,7 @@
 FROM python:3.13-slim-bookworm
 ARG NUNIF_REV=92c294e6624802dd78042ebd47370a127a6d6f96
 ENV PYTHONUNBUFFERED=1 PYTHONUTF8=1 GRADIO_ANALYTICS_ENABLED=False HOME=/tmp
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl libgomp1 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl libgomp1 gcc libc6-dev && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/nunif && curl -fsSL --retry 3 https://codeload.github.com/nagadomi/nunif/tar.gz/${NUNIF_REV} | tar -xz --strip-components=1 -C /opt/nunif
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu132 torch==2.14.1+cu132 torchvision==0.29.1+cu132 && pip install --no-cache-dir -r /opt/nunif/requirements.txt gradio==6.32.0

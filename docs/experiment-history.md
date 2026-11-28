@@ -6,6 +6,7 @@
 - [LTX 扩画、人物与接缝实验](experiment-ltx.md)
 - [H3 扩画、投影、黑边与提速实验](experiment-h3.md)
 - [目前版本的同段对照和五段计时](benchmarks.md)
+- [LTX‑2.5 七项画外清晰度与快动作测试](experiment-ltx25-quality.md)
 
 ## 如何阅读结果
 

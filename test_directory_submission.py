@@ -201,15 +201,17 @@ class DirectorySubmissionTests(unittest.TestCase):
         self.assertCountEqual(visible, [*BASE_FIELDS, *CONTROLS])
         params = list(inspect.signature(app.submit).parameters)
         self.assertEqual(params[params.index("union_enabled"):],
-                         [*(k for k in CONTROLS if k not in ("front_only", "union_variant")), "outpaint_model",
-                          *app.H3_FIELDS, "front_only", "view_zoom", "union_variant"])
+                         [*(k for k in CONTROLS if k not in ("front_only", "union_variant",
+                                                            "opening_window_frames", "generation_order")), "outpaint_model",
+                          *app.H3_FIELDS, "front_only", "view_zoom", "union_variant",
+                          "opening_window_frames", "generation_order"])
         changes = dict(guide_extension_enabled=False, guide_extension_width=48, guide_extension_margin=20,
                        guide_extension_blur=4, guide_extension_contrast=50,
                        seam_luma=False, seam_strength=.65, observed_edges=False, observed_strength=.3,
                        anime_detail=False, detail_strength=.25, source_mask_enabled=True, source_mask_inside=.85, source_mask_outside=.15,
-                       source_attention=.75, union_enabled=False, steps=6, generation_fps=16,
+                       source_attention=.75, portrait_enabled=False, union_enabled=False, steps=6, generation_fps=16,
                        detector_cuda=True, iw3_batch=2, offload_streams=4, joint_audio=False, png_compression=0,
-                       front_only=False)
+                       front_only=False, opening_window_frames=89, generation_order="倒序")
         for item in ("集合/a.mp4", "其他"):
             _, key = self.submit(self.src / item, **changes)
             saved = json.loads(app.get_job(key)["spec"])["vr360"]
@@ -233,6 +235,22 @@ class DirectorySubmissionTests(unittest.TestCase):
         self.assertEqual((opts["outpaint_model"], opts["steps"], opts["source_mask_outside"]),
                          ("ltx25", 12, 0.2))
         self.assertNotIn("h3_union", opts)
+        self.assertIs(opts["portrait_enabled"], True)
+        self.assertEqual(opts["window_frames"], 121)
+        self.assertEqual((opts["opening_window_frames"], opts["generation_order"]), (153, "自动"))
+
+    def test_ltx_window_and_portrait_defaults_in_both_presets(self):
+        for model in ("ltx2", "ltx25"):
+            for name in ("快速", "质量"):
+                _, options = app.generation_profile(name, model)
+                self.assertEqual(options["window_frames"], 121)
+                self.assertEqual((options["opening_window_frames"], options["generation_order"]), (153, "自动"))
+                self.assertIs(options["portrait_enabled"], True)
+        _, options = app.generation_profile("快速", "h3")
+        self.assertNotIn("portrait_enabled", options)
+        self.assertNotIn("generation_order", options)
+        self.assertNotIn("opening_window_frames", options)
+
 
     def test_ltx_quality_preset_persists_syfe_and_fast_reuses_official_defaults(self):
         with patch("vr360_options.ltx25_available", return_value=True), \
@@ -254,6 +272,32 @@ class DirectorySubmissionTests(unittest.TestCase):
         with patch("vr360_options.syfe_union_path", return_value=None):
             with self.assertRaisesRegex(ValueError, "缺少 SyFe"):
                 e.prepare_job("其他/b.mov", mode="VR180 110°", auto_stage=True, union_variant="syfe")
+
+    def test_rife_is_queued_only_for_the_installed_ltx25_quality_profile(self):
+        with (
+            patch("vr360_options.ltx25_available", return_value=True),
+            patch("vr360_options.syfe_union_path", return_value=Path("syfe.safetensors")),
+        ):
+            cases = (
+                ("ltx25", "质量", True, {}, True),
+                ("ltx25", "快速", True, {}, False),
+                ("ltx25", "质量", False, {}, False),
+                ("ltx25", "质量", True, {"steps": 12}, False),
+                ("ltx2", "质量", True, {}, False),
+            )
+            for model, preset, installed, custom, expected in cases:
+                with (
+                    self.subTest(model=model, preset=preset, installed=installed, custom=custom),
+                    patch("app.rife_available", return_value=installed),
+                    patch("vr360_options.rife_available", return_value=installed),
+                ):
+                    selected, options = app.generation_profile(preset, model)
+                    _, job = app.submit(
+                        "其他/b.mov", 3.5, 0, "VDA_S", auto_stage=True, keep_center=True,
+                        outpaint_model=selected, **{**options, **custom},
+                    )
+                    saved = json.loads(app.get_job(job)["spec"])["vr360"]
+                    self.assertIs(saved.get("rife_enabled", False), expected)
 
     def test_h3_routing_and_inactive_parameters(self):
         for enabled in (False, True):

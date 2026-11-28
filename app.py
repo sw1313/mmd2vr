@@ -16,7 +16,7 @@ from PIL import Image
 import engine as e
 from vr360_options import H3_CHECKPOINTS, H3_FIELDS, H3_INFO, H3_PROMPT, H3_NEGATIVE, LTX_ONLY
 from vr360_options import CUSTOM_PREFIX, available_model_choices, custom_model, unsupported_custom_settings
-from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS
+from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS, rife_available
 from vr360_options import DEFAULT_VIEW_ZOOM, LTX_DEFAULTS, UNION_LABELS, VIEW_ZOOM_RANGE, syfe_union_path
 
 STATUS = {
@@ -324,7 +324,7 @@ def submit(
     sampler='euler_ancestral',
     steps=8,
     cfg=1.0,
-    window_frames=121,
+    window_frames=CONTROLS["window_frames"][1],
     window_overlap=8,
     split_shots=True,
     seed_per_shot=True,
@@ -351,6 +351,7 @@ def submit(
     source_mask_enabled=CONTROLS["source_mask_enabled"][1],
     source_mask_inside=1.0,
     source_mask_outside=0.10,
+    portrait_enabled=CONTROLS["portrait_enabled"][1],
     source_attention=1.0,
     detector_cuda=True,
     offload_streams=2,
@@ -366,7 +367,14 @@ def submit(
     h3_cfg=1.25, h3_sampler="res_multistep", h3_prompt=H3_PROMPT, h3_negative=H3_NEGATIVE,
     h3_window=141, h3_overlap=8,
     front_only=CONTROLS["front_only"][1], view_zoom=DEFAULT_VIEW_ZOOM, union_variant="official",
+    opening_window_frames=CONTROLS["opening_window_frames"][1],
+    generation_order=CONTROLS["generation_order"][1],
 ):
+    rife_enabled = (
+        outpaint_model == "ltx25"
+        and rife_available()
+        and profile_match(outpaint_model, locals()) == "质量"
+    )
     if not rel:
         raise gr.Error("请选择视频或素材目录")
     if (
@@ -427,6 +435,9 @@ def submit(
             steps=steps,
             cfg=cfg,
             window_frames=window_frames,
+            opening_window_frames=opening_window_frames,
+            generation_order=generation_order,
+            rife_enabled=rife_enabled,
             window_overlap=window_overlap,
             split_shots=split_shots,
             seed_per_shot=seed_per_shot,
@@ -453,6 +464,7 @@ def submit(
             source_mask_enabled=source_mask_enabled,
             source_mask_inside=source_mask_inside,
             source_mask_outside=source_mask_outside,
+            portrait_enabled=portrait_enabled,
             source_attention=source_attention,
             detector_cuda=detector_cuda,
             offload_streams=offload_streams,
@@ -523,6 +535,8 @@ def mode_label(spec):
                 label += f" · H3 Union 2.0 ×{opts['h3_strength']:g}" if opts["h3_union"] else " · 无 Union"
             elif "steps" in opts:
                 label += f" · {opts['steps']} 步"
+                if "generation_order" in opts and opts.get("split_shots", True):
+                    label += f" · 首窗口 {opts['generation_order']} / {opts['opening_window_frames']} 帧"
                 if opts.get("front_only"):
                     label += " · 前半球"
             if opts.get("detector_cuda"):
@@ -932,6 +946,8 @@ def profile_header(selection, settings, match):
         canvas = "前半球" if settings["front_only"] else "全景画布"
         union = UNION_LABELS[settings["union_variant"]] if settings["union_enabled"] else "Union 关闭"
         summary = f"{settings['generation_fps']} fps · {int(settings['steps'])} 步 · {canvas} · {union}"
+        if selection == "ltx25" and match == "质量" and rife_available():
+            summary += " · RIFE 画外插帧"
     return f"""
         <div class="profile-heading">
             <div><h3>外围生成预设</h3><p>{escape(summary)}</p></div>
@@ -958,6 +974,8 @@ def profile_description(level, selection, has_syfe):
         detail = f"{fps} fps · {settings['steps']} 步 · 前半球"
         if settings["union_variant"] == "syfe" and not has_syfe:
             detail = "需要安装 SyFe Union 权重"
+        elif model == "ltx25" and level == "质量" and rife_available():
+            detail += " · RIFE 画外插帧"
     return f"""
         <h4>{level}档</h4>
         <p>{description}</p>
@@ -1386,9 +1404,12 @@ def build():
                 src,
                 fast_closeup,
                 *(base_controls[name] for name in BASE_FIELDS),
-                *(style_controls[name] for name in CONTROLS if name not in ("front_only", "union_variant")),
+                *(style_controls[name] for name in CONTROLS if name not in (
+                    "front_only", "union_variant", "opening_window_frames", "generation_order",
+                )),
                 backend, *(h3_controls[k] for k in H3_FIELDS), style_controls["front_only"], view_zoom,
                 style_controls["union_variant"],
+                style_controls["opening_window_frames"], style_controls["generation_order"],
             ],
             [message, key],
             api_name="submit",
