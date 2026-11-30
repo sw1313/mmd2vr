@@ -52,4 +52,9 @@ docker compose ps
 - [LTX‑2.5 七项画质试验与 RIFE 上线计时](docs/experiment-ltx25-quality.md)
 - [历史实验档案 · 采用、放弃与未完成的方案](docs/experiment-history.md)
 - [模型目录和获取来源](docs/models.md) · [导入自己的扩画模型](docs/models.md#导入自己的外围扩画模型)
-- [第三方来源及许可证](THIRD_PARTY_NOTICES.md)
+
+## 许可证
+
+mmd2vr 自有的程序源码、构建脚本、工作流配置及测试代码采用 GNU General Public License v3.0（`GPL-3.0-only`）。[许可证全文](LICENSE)
+
+第三方节点、模型权重和示例图中的素材分别适用各自的授权条款。[第三方来源及许可证](THIRD_PARTY_NOTICES.md)
