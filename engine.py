@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from filelock import FileLock, Timeout
 
+import iw3_external_depth
 import vr180
 from vr360_options import VIEW_ZOOM_RANGE, style_options
 
@@ -46,10 +47,10 @@ STAGE_METHODS = {
     "仅用空舞台（无匹配用环境光）": REFERENCE_STAGE,
 }
 WIDTHS = (0, 1280, 1920, 2560)  # 0 selects the automatic output size.
-MODELS_ALLOWED = {"VDA_S", "VDA_Metric_L"}
+MODELS_ALLOWED = {"VDA_S", "VDA_Metric_S", "VDA_Metric_L", iw3_external_depth.MODEL}
 VERSION = "q2-1.0-92c294e"
 OUTPUT_NAME = re.compile(
-    r"(?P<stem>.+)_(?:[ABC]|D\d+(?:\.\d+)?)(?:_MetricL)?_(?P<key>[0-9a-f]{8})"
+    r"(?P<stem>.+)_(?:[ABC]|D\d+(?:\.\d+)?)(?P<depth_tag>_Metric[LS]|_ExtDepth)?_(?P<key>[0-9a-f]{8})"
     r"(?:_Zoom\d+(?:\.\d+)?)?(?:_Center)?(?:_Curve\d+)?"
     r"_(?:(?:H3|LTX25|LTX25W4A8|VR360A|VACE|PlateOnly|Stage)_)?"
     r"(?:(?:FOV(?P<angle>75|100|110)_LR_180)|LRF_Full_SBS)\.mp4",
@@ -214,6 +215,7 @@ def prepare_job(
     observed_edges=True,
     anime_detail=True,
     view_zoom=1.0,
+    external_depth_path=None,
     **style,
 ):
     path = source(rel)
@@ -249,6 +251,15 @@ def prepare_job(
         "version": VERSION,
         "pilot": pilot,
     }
+    if model == iw3_external_depth.MODEL:
+        if start or length:
+            raise ValueError("外部深度只支持完整原片，片段需另存为独立视频再配套生成深度图")
+        manifest = media_path(external_depth_path or path.with_suffix(".iw3.yml"), INPUT)
+        package = external_depth_for(path, manifest, video(probe(path)))
+        spec["external_depth"] = {
+            "manifest": manifest.relative_to(INPUT.resolve()).as_posix(),
+            "signature": package.signature,
+        }
     default_folder = Path("Quest2试片") if pilot else Path(spec["rel"]).parent
     if output_path is not None or listing_root != ".":
         folder = media_path(OUTPUT if output_path is None else output_path, OUTPUT)
@@ -321,10 +332,17 @@ def insert_jobs(jobs, scan_existing=None):
     return [key for key, _ in jobs], queued
 
 
+def prepare_jobs(paths, *args, **options):
+    paths = list(paths)
+    if (options.get("model") == iw3_external_depth.MODEL
+            and options.get("external_depth_path") and len(paths) != 1):
+        raise ValueError("批量外部深度需为每个视频提供同名的 .iw3.yml，路径栏请留空")
+    return [prepare_job(path, *args, **options) for path in paths]
+
+
 def enqueue_many(paths, *args, **options):
     # Finish filesystem and model checks before taking the SQLite write lock.
-    jobs = [prepare_job(path, *args, **options) for path in paths]
-    return insert_jobs(jobs)
+    return insert_jobs(prepare_jobs(paths, *args, **options))
 
 
 def output_identity(spec):
@@ -364,9 +382,16 @@ def completed_output(spec, index=None, require_known_source=False):
     source_has_audio = any(stream["codec_type"] == "audio" for stream in source_meta["streams"])
     custom = spec.get("vr360", {}).get("custom_model")
     for file, prefix in matches:
+        match = OUTPUT_NAME.fullmatch(file.name)
+        external_file = bool(match and (match["depth_tag"] or "").lower() == "_extdepth")
+        external_job = bool(spec.get("external_depth"))
+        if external_file != external_job:
+            continue
         with db() as connection:
             records = connection.execute("SELECT spec FROM jobs WHERE id LIKE ?", (prefix + "%",)).fetchall()
         related = [json.loads(row["spec"]) for row in records]
+        if external_job and spec not in related:
+            continue
         if related and not any(
             old["rel"] == spec["rel"] and not old.get("pilot") and not old.get("start") and not old.get("length")
             and (old.get("size"), old.get("mtime")) == (spec.get("size"), spec.get("mtime"))
@@ -402,7 +427,7 @@ def completed_output(spec, index=None, require_known_source=False):
 
 
 def enqueue_batch(paths, **options):
-    jobs = [prepare_job(path, **options) for path in paths]
+    jobs = prepare_jobs(paths, **options)
     specs = [json.loads(packed) for _, packed in jobs]
     identities = [output_identity(spec) for spec in specs]
     identities_count = {}
@@ -561,6 +586,40 @@ def fps(stream):
     raise ValueError("无法确定源帧率")
 
 
+def normalized_rate(stream):
+    rate = min(fps(stream), Fraction(60))
+    standard_rates = (
+        Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001),
+        Fraction(30), Fraction(50), Fraction(60000, 1001), Fraction(60),
+    )
+    return next((value for value in standard_rates if abs(rate - value) < 0.002), rate)
+
+
+def is_over_eight_bit(stream):
+    pix_fmt = stream.get("pix_fmt", "")
+    raw = stream.get("bits_per_raw_sample")
+    return (
+        (str(raw).isdigit() and int(raw) > 8)
+        or any(bit in pix_fmt for bit in ("9le", "9be", "10", "12", "14", "16", "48", "64", "p010", "p012", "p016"))
+    )
+
+
+def external_depth_for(path, manifest, stream):
+    package = iw3_external_depth.read_package(manifest, path)
+    rate = normalized_rate(stream)
+    if abs(package.rate - rate) > 0.00001 or abs(fps(stream) - rate) > 0.002:
+        raise ValueError(f"外部深度须与原片使用相同的恒定帧率（{rate} fps）")
+    try:
+        nominal = Fraction(stream["r_frame_rate"])
+    except (KeyError, ValueError, ZeroDivisionError):
+        nominal = rate
+    if abs(nominal - rate) > 0.002:
+        raise ValueError("外部深度需要先把原片转成恒定帧率视频")
+    if is_over_eight_bit(stream) or stream.get("color_transfer") in ("smpte2084", "arib-std-b67"):
+        raise ValueError("外部深度目前仅支持 8 位 SDR 原片")
+    return package
+
+
 def canvas(stream, cap):
     w, h = stream["width"], stream["height"]
     sar = stream.get("sample_aspect_ratio", "1:1")
@@ -695,20 +754,7 @@ def transcode(key, s):
     length = min(s["length"] or duration, duration - s["start"])
     if length < 0.25:
         raise ValueError("片段在文件末尾之外或不足 0.25 秒")
-    rate = min(fps(v), Fraction(60))
-    for standard in [
-        Fraction(24000, 1001),
-        Fraction(24),
-        Fraction(25),
-        Fraction(30000, 1001),
-        Fraction(30),
-        Fraction(50),
-        Fraction(60000, 1001),
-        Fraction(60),
-    ]:
-        if abs(rate - standard) < 0.002:
-            rate = standard
-            break
+    rate = normalized_rate(v)
     mode = s.get("mode", CINEMA)
     angle = MODES[mode]
     curvature = s.get("curvature", 0) if angle else 0
@@ -717,11 +763,24 @@ def transcode(key, s):
     w, h = size.source_eye_width, size.source_eye_height
     ten = any(bit in v.get("pix_fmt", "") for bit in ("10", "12", "16"))
     pix = "yuv420p10le" if ten else "yuv420p"
+    external = s.get("external_depth")
+    if s["model"] == iw3_external_depth.MODEL:
+        if not external:
+            raise ValueError("任务缺少外部深度配置")
+        depth_path = media_path(external["manifest"], INPUT)
+        depth_package = external_depth_for(path, depth_path, v)
+        if depth_package.signature != external["signature"]:
+            raise ValueError("外部深度图或 YAML 已变化，请重新提交任务")
+        iw3_external_depth.validate_depth_images(depth_package, (w, h))
     name = s["pilot"] or path.stem[:65]
     strength = divergence(s["profile"])
     level = {1.0: "A", 2.0: "B", 3.0: "C"}.get(strength, f"D{strength:.1f}")
     if s["model"] == "VDA_Metric_L":
         level += "_MetricL"
+    elif s["model"] == "VDA_Metric_S":
+        level += "_MetricS"
+    elif external:
+        level += "_ExtDepth"
     folder = job_output_folder(s)
     folder.mkdir(parents=True, exist_ok=True)
     suffix = f"FOV{angle}_LR_180" if angle else "LRF_Full_SBS"
@@ -789,28 +848,44 @@ def transcode(key, s):
             clip,
         ]
         run_step(key, "准备片段", cmd, 1, frames)
+        iw3_input = clip
+        model_args = [
+            "--depth-model", s["model"], "--scene-detect", "--ema-normalize",
+            "--max-fps", "120", "--resolution", "392",
+        ]
+        stereo_title = f"估深与双眼合成（立体强度 {strength:.1f}）"
+        if external:
+            rgb_dir = work / "iw3-rgb"
+            rgb_dir.mkdir()
+            first = depth_package.frames[0].stem
+            pattern = rgb_dir / f"%0{len(first)}d.png"
+            run_step(
+                key, "为外部深度准备原片帧",
+                common + [
+                    "-i", clip, "-map", "0:v:0", "-fps_mode", "passthrough",
+                    "-pix_fmt", "rgb24", "-threads", "4", "-compression_level", "1",
+                    "-start_number", int(first), pattern,
+                ],
+                1, frames,
+            )
+            iw3_input = iw3_external_depth.write_import_manifest(work, depth_package, rgb_dir, rate)
+            model_args = []
+            stereo_title = f"导入外部深度与双眼合成（立体强度 {strength:.1f}）"
         cmd = [
             sys.executable,
             "-m",
             "iw3",
             "-i",
-            clip,
+            iw3_input,
             "-o",
             stereo,
-            "--depth-model",
-            s["model"],
+            *model_args,
             "--method",
             "row_flow_v3",
             "--divergence",
             strength,
             "--convergence",
             "0.5",
-            "--scene-detect",
-            "--ema-normalize",
-            "--max-fps",
-            "120",
-            "--resolution",
-            "392",
             "--batch-size",
             str(s.get("vr360", {}).get("iw3_batch", 1)),
             "--video-codec",
@@ -825,13 +900,15 @@ def transcode(key, s):
         ]
         run_step(
             key,
-            f"估深与双眼合成（立体强度 {strength:.1f}）",
+            stereo_title,
             cmd,
             2,
             frames,
             env,
             NUNIF,
         )
+        if external and iw3_external_depth.read_package(depth_path, path).signature != external["signature"]:
+            raise ValueError("外部深度在合成期间已变化，请重新提交任务")
         final = work / "final.mp4"
         stage_path = None
         if angle and s.get("stage_version"):

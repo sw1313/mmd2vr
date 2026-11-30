@@ -6,6 +6,31 @@
 
 iw3 从模型根目录的 `iw3/pretrained_models/hub` 加载模型缓存。在新机器首次运行时，iw3 会按所选深度模型下载所需文件。如果使用 VDA_Metric_L，也可以把 `metric_video_depth_anything_vitl.pth` 放到该缓存的 `checkpoints` 中。[iw3](https://github.com/nagadomi/nunif/tree/92c294e6624802dd78042ebd47370a127a6d6f96/iw3) · [Metric Video Depth Anything Large](https://huggingface.co/depth-anything/Metric-Video-Depth-Anything-Large)
 
+WebUI 的「视频深度模型」可选 `VDA_Metric_S`，默认仍为 `VDA_Metric_L`。首次使用时，iw3 自动下载 Small 权重。也可将 `metric_video_depth_anything_vits.pth` 放入同一缓存目录。[Metric Video Depth Anything Small](https://huggingface.co/depth-anything/Metric-Video-Depth-Anything-Small)
+
+
+### 导入外部深度
+
+在「视频深度模型」选「导入外部深度（iw3 YAML）」。单片可指定素材根目录内的 YAML 文件。路径栏留空时，应用会寻找和原片同目录、同名的 `视频文件名.iw3.yml`，目录批量任务也用这个规则。
+
+- 使用完整的 8 位 SDR 恒帧率视频，最高 60 fps。需要导入某个片段时，先把原片裁成单独的视频，再为该视频生成逐帧深度图。
+- YAML 使用 iw3 视频导出格式。若填写 `basename`，它须与原片文件名（不含扩展名）一致。支持整数或分数帧率，例如 `30000/1001`。
+- `depth_dir` 使用相对于 YAML 的路径。目录放置与原片一一对应的 **16 位灰度 PNG**。数字编号应连续、位数一致，各帧尺寸一致，深度图宽高比应与原片一致。可直接使用 iw3 的 `--export-disparity --export-depth-only` 生成这一文件夹与 YAML。
+- 应用解码所选原片生成 RGB 帧，从原片封装音轨。之后的投影、外围扩画和交付校验沿用正常流程。长片需要为临时 PNG 预留空间。若深度文件在任务入队后发生变化，重新提交任务。
+
+下面的最小示例假设 `sample.mp4` 为 30 fps，深度目录的图已转换为白近黑远的归一化视差。使用 iw3 原生导出时，保留它生成的 `mapper` 和边缘处理配置。
+
+```yaml
+type: video
+basename: sample
+fps: 30
+depth_dir: sample-depth
+mapper: none
+skip_mapper: true
+```
+
+[iw3 外部深度格式](https://github.com/nagadomi/nunif/issues/97#issuecomment-2027349722)
+
 ## ComfyUI 运行环境
 
 Docker worker 会安装项目使用的 ComfyUI 提交。Windows 可另行准备同一提交及其 CUDA PyTorch 和 Python 依赖，然后在启动前设置 `MMD_COMFY` 为 ComfyUI 目录，`MMD_STAGE_PYTHON` 为其 Python 解释器。H3 在 Windows 使用 `MMD_H3_PYTHON`，可以指向同一个环境。该环境还需安装 `onnxruntime-gpu`、`opencv-python-headless` 和 `gguf`。[ComfyUI 固定提交](https://github.com/Comfy-Org/ComfyUI/tree/0072b8680dd2db0b6d68c06f718fa33bd92a728c)

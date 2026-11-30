@@ -370,6 +370,7 @@ def submit(
     front_only=CONTROLS["front_only"][1], view_zoom=DEFAULT_VIEW_ZOOM, union_variant="official",
     opening_window_frames=CONTROLS["opening_window_frames"][1],
     generation_order=CONTROLS["generation_order"][1],
+    external_depth_path="",
 ):
     rife_enabled = (
         outpaint_model in LTX25_MODELS
@@ -390,6 +391,8 @@ def submit(
         root, selected, dest = submission_paths(rel, listing_root, single_video, output_path, keep_folders)
         folder = selected.is_dir()
         if folder:
+            if model == e.iw3_external_depth.MODEL and (external_depth_path or "").strip():
+                raise ValueError("批量外部深度请用每部视频同名的 .iw3.yml，路径栏留空")
             _, files = scan_directory(selected)
             if not files:
                 raise gr.Error("此目录及其子目录中没有支持的视频文件")
@@ -402,6 +405,7 @@ def submit(
             profile=level,
             width=int(width),
             model=model,
+            external_depth_path=(external_depth_path or "").strip(),
             mode=mode,
             curvature=curvature,
             keep_center=keep_center,
@@ -1101,8 +1105,19 @@ def build():
                     [("自动", 0), *e.WIDTHS[1:]], value=0, label="分辨率（单眼上限）"
                 )
                 model = gr.Dropdown(
-                    sorted(e.MODELS_ALLOWED), value="VDA_Metric_L", label="视频深度模型"
+                    [(name, name) for name in sorted(e.MODELS_ALLOWED - {e.iw3_external_depth.MODEL})]
+                    + [("导入外部深度（iw3 YAML）", e.iw3_external_depth.MODEL)],
+                    value="VDA_Metric_L", label="视频深度模型",
                 )
+            external_depth = gr.Textbox(
+                label="外部深度 YAML（可选）", visible=False,
+                info="单个视频可指定素材目录中的 YAML。留空时，按每部原片的同名 .iw3.yml 自动匹配。"
+                     "支持帧率和帧数一致的 8 位 SDR 原片与 16 位灰度深度图。",
+            )
+            def show_external_depth(selection):
+                return gr.update(visible=selection == e.iw3_external_depth.MODEL)
+
+            model.change(show_external_depth, model, external_depth, api_name=False)
             sizes = gr.Textbox(label="预计输出尺寸", interactive=False)
             auto_stage = gr.Checkbox(
                 label="启用外围扩画",
@@ -1351,6 +1366,7 @@ def build():
             "view_zoom": view_zoom,
             "width": width,
             "model": model,
+            "external_depth_path": external_depth,
             "auto_stage": auto_stage,
             "match_stage": match_stage, "seam_luma": seam_luma,
             "generation_fps": generation_fps, "seed": seed,
@@ -1362,6 +1378,7 @@ def build():
         reset = reset_baseline.click(partial(reset_generation_settings, generation_defaults),
                                     inputs=backend, outputs=list(generation_controls.values()), api_name=False)
         reflect(reset)
+        reset.success(show_external_depth, model, external_depth, api_name=False)
         previous = gr.State()
         loaded = app.load(
             partial(
@@ -1382,6 +1399,7 @@ def build():
         loaded.success(lambda m, on: [gr.update(visible=m != e.CINEMA and on) for _ in visibility_controls],
                        [mode, auto_stage], visibility_controls, api_name=False)
         loaded.success(model_visibility, backend, group_outputs, api_name=False)
+        loaded.success(show_external_depth, model, external_depth, api_name=False)
         reflect(loaded)
         loaded.success(dimensions, [src, width, mode], sizes, api_name=False)
         path_inputs = [input_root, current, src, output, keep_folders]
@@ -1449,6 +1467,7 @@ def build():
                 backend, *(h3_controls[k] for k in H3_FIELDS), style_controls["front_only"], view_zoom,
                 style_controls["union_variant"],
                 style_controls["opening_window_frames"], style_controls["generation_order"],
+                external_depth,
             ],
             [message, key],
             api_name="submit",

@@ -107,7 +107,7 @@ class DirectorySubmissionTests(unittest.TestCase):
         self.assertTrue({entry[0] for entry in app.CONTROLS.values()} <= labels)
         for field in fields:
             with self.subTest(field=field["label"]):
-                if field["label"] in {"输入根目录", "输出根目录", "本次处理目录（含子目录）", "单个视频（可选）"}:
+                if field["label"] in {"输入根目录", "输出根目录", "本次处理目录（含子目录）", "单个视频（可选）", "外部深度 YAML（可选）"}:
                     self.assertTrue(field.get("info"))
                     self.assertNotIn("默认值", field["info"])
                     continue
@@ -226,7 +226,7 @@ class DirectorySubmissionTests(unittest.TestCase):
                          [*(k for k in CONTROLS if k not in ("front_only", "union_variant",
                                                             "opening_window_frames", "generation_order")), "outpaint_model",
                           *app.H3_FIELDS, "front_only", "view_zoom", "union_variant",
-                          "opening_window_frames", "generation_order"])
+                          "opening_window_frames", "generation_order", "external_depth_path"])
         changes = dict(guide_extension_enabled=False, guide_extension_width=48, guide_extension_margin=20,
                        guide_extension_blur=4, guide_extension_contrast=50,
                        seam_luma=False, seam_strength=.65, observed_edges=False, observed_strength=.3,
