@@ -14,6 +14,7 @@ import gradio as gr
 from PIL import Image
 
 import engine as e
+from vr360_options import LTX25_MODELS, LTX25_W4A8
 from vr360_options import H3_CHECKPOINTS, H3_FIELDS, H3_INFO, H3_PROMPT, H3_NEGATIVE, LTX_ONLY
 from vr360_options import CUSTOM_PREFIX, available_model_choices, custom_model, unsupported_custom_settings
 from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS, rife_available
@@ -371,7 +372,7 @@ def submit(
     generation_order=CONTROLS["generation_order"][1],
 ):
     rife_enabled = (
-        outpaint_model == "ltx25"
+        outpaint_model in LTX25_MODELS
         and rife_available()
         and profile_match(outpaint_model, locals()) == "质量"
     )
@@ -514,7 +515,7 @@ def mode_label(spec):
         if spec.get("stage_preset"):
             label += " · " + spec["stage_preset"]
         label += " · " + {
-            e.VR360_A: {"h3": "外围扩画", "ltx25": "LTX-2.5 VR360 A"}.get(
+            e.VR360_A: {"h3": "外围扩画", "ltx25": "LTX-2.5 VR360 A", LTX25_W4A8: "LTX-2.5 W4A8"}.get(
                 spec.get("vr360", {}).get("outpaint_model"), "LTX-2.3 VR360 A"
             ),
             e.CONTEXT_STAGE: "含角色扩画",
@@ -642,6 +643,28 @@ def stereo_output_progress(key, stage_started, anime_detail):
         age = max(0, int(time.time() - max(stat.st_mtime for _, stat in outputs)))
         return f"<p>扩画帧已生成，正在进行双眼边缘合成。已写入{sizes}，最近写入在 {age} 秒前。</p>"
     return None
+
+
+def queue_controls():
+    with e.db() as conn:
+        paused = e.queue_paused(conn)
+    online = e.worker_online()
+    if not online:
+        status = "**转制 Worker 未运行**。请先启动 Worker。"
+    elif paused:
+        status = "**队列已暂停**。当前任务可完成，排队任务会保留。"
+    else:
+        status = "**队列自动处理已开启**。"
+    controls = (status, gr.update(interactive=not paused),
+                gr.update(interactive=paused and online))
+    return [*controls, *controls]
+
+
+def change_queue_pause(paused):
+    if not paused and not e.worker_online():
+        raise gr.Error("转制 Worker 未运行，请先启动 Worker")
+    e.set_queue_paused(paused)
+    return queue_controls()
 
 
 def live_progress():
@@ -788,7 +811,7 @@ def remember_field(name, value, previous):
 
 
 def reset_generation_settings(defaults, selection):
-    if selection in ("ltx2", "ltx25"):
+    if selection in ("ltx2", *LTX25_MODELS):
         defaults = {**defaults, **LTX_DEFAULTS, "outpaint_model": selection}
     elif selection and selection.startswith(CUSTOM_PREFIX):
         defaults = {**defaults, "outpaint_model": selection}
@@ -946,7 +969,10 @@ def profile_header(selection, settings, match):
         canvas = "前半球" if settings["front_only"] else "全景画布"
         union = UNION_LABELS[settings["union_variant"]] if settings["union_enabled"] else "Union 关闭"
         summary = f"{settings['generation_fps']} fps · {int(settings['steps'])} 步 · {canvas} · {union}"
-        if selection == "ltx25" and match == "质量" and rife_available():
+        if selection in LTX25_MODELS:
+            quantization = "W4A8" if selection == LTX25_W4A8 else "Q4_K_M"
+            summary = f"{quantization} · {summary}"
+        if selection in LTX25_MODELS and match == "质量" and rife_available():
             summary += " · RIFE 画外插帧"
     return f"""
         <div class="profile-heading">
@@ -971,10 +997,13 @@ def profile_description(level, selection, has_syfe):
         detail = f"{size} × {size} · {fps} fps · {settings['h3_steps']} 步"
     else:
         description = f'<span class="profile-union">{UNION_LABELS[settings["union_variant"]]} 参考分辨率</span>'
+        if model in LTX25_MODELS:
+            label = "W4A8" if model == LTX25_W4A8 else "Q4_K_M"
+            description = f"{label} · {description}"
         detail = f"{fps} fps · {settings['steps']} 步 · 前半球"
         if settings["union_variant"] == "syfe" and not has_syfe:
             detail = "需要安装 SyFe Union 权重"
-        elif model == "ltx25" and level == "质量" and rife_available():
+        elif model in LTX25_MODELS and level == "质量" and rife_available():
             detail += " · RIFE 画外插帧"
     return f"""
         <h4>{level}档</h4>
@@ -1250,7 +1279,16 @@ def build():
                         api_name="analyze_background",
                         concurrency_limit=1,
                     )
+        queue_panels = []
+        def queue_panel():
+            state = gr.Markdown()
+            with gr.Row():
+                pause_queue = gr.Button("暂停队列", interactive=False)
+                resume_queue = gr.Button("继续处理", variant="primary", interactive=False)
+            queue_panels.append((state, pause_queue, resume_queue))
+
         with tabs, gr.Tab("运行监控", id="monitor"):
+            queue_panel()
             live = gr.HTML()
             live_log = gr.Textbox(
                 label="实时任务日志",
@@ -1264,6 +1302,7 @@ def build():
                 release = gr.Button("停止当前及排队任务并释放 GPU", variant="stop")
             release_message = gr.Textbox(label="停止结果", interactive=False)
         with tabs, gr.Tab("任务队列", id="queue"):
+            queue_panel()
             table = gr.Dataframe(
                 headers=["任务 ID", "状态", "阶段", "视频", "强度", "播放模式", "范围"],
                 datatype=["str"] * 7,
@@ -1421,6 +1460,14 @@ def build():
         release.click(
             e.stop_queue, outputs=release_message, queue=False, api_name="stop_queue"
         ).then(live_progress, outputs=[live, live_log], queue=False, api_name=False)
+        queue_panel_outputs = [component for panel in queue_panels for component in panel]
+        app.load(queue_controls, outputs=queue_panel_outputs, queue=False, api_name=False)
+        for _, pause_queue, resume_queue in queue_panels:
+            for button, paused in ((pause_queue, True), (resume_queue, False)):
+                button.click(partial(change_queue_pause, paused), outputs=queue_panel_outputs,
+                             queue=False, api_name=False)
+        gr.Timer(2).tick(queue_controls, outputs=queue_panel_outputs, queue=False, api_name=False,
+                         show_progress="hidden")
         app.load(queue, outputs=table)
         app.load(live_progress, outputs=[live, live_log], queue=False)
         gr.Timer(2).tick(

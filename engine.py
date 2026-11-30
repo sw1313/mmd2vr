@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 import vr180
 from vr360_options import VIEW_ZOOM_RANGE, style_options
@@ -51,7 +51,7 @@ VERSION = "q2-1.0-92c294e"
 OUTPUT_NAME = re.compile(
     r"(?P<stem>.+)_(?:[ABC]|D\d+(?:\.\d+)?)(?:_MetricL)?_(?P<key>[0-9a-f]{8})"
     r"(?:_Zoom\d+(?:\.\d+)?)?(?:_Center)?(?:_Curve\d+)?"
-    r"_(?:(?:H3|LTX25|VR360A|VACE|PlateOnly|Stage)_)?"
+    r"_(?:(?:H3|LTX25|LTX25W4A8|VR360A|VACE|PlateOnly|Stage)_)?"
     r"(?:(?:FOV(?P<angle>75|100|110)_LR_180)|LRF_Full_SBS)\.mp4",
     re.IGNORECASE,
 )
@@ -83,6 +83,26 @@ def initialize():
         c.execute("""CREATE TABLE IF NOT EXISTS job_progress (
             job TEXT PRIMARY KEY, step INTEGER NOT NULL, frames INTEGER NOT NULL,
             log_offset INTEGER NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS queue_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL CHECK(paused IN (0,1)))""")
+        c.execute("INSERT OR IGNORE INTO queue_state VALUES (1,0)")
+
+
+def queue_paused(conn):
+    return bool(conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()[0])
+
+
+def set_queue_paused(paused):
+    with db() as conn:
+        conn.execute("UPDATE queue_state SET paused=? WHERE id=1", (int(paused),))
+
+
+def worker_online():
+    try:
+        with FileLock(STATE / "worker.lock", timeout=0):
+            return False
+    except Timeout:
+        return True
 
 
 def media_path(value, root):
@@ -707,7 +727,7 @@ def transcode(key, s):
     suffix = f"FOV{angle}_LR_180" if angle else "LRF_Full_SBS"
     if s.get("stage_version"):
         backend = s.get("vr360", {}).get("outpaint_model")
-        vr360_prefix = {"h3": "H3_", "ltx25": "LTX25_"}.get(backend, "VR360A_")
+        vr360_prefix = {"h3": "H3_", "ltx25": "LTX25_", "ltx25_w4a8": "LTX25W4A8_"}.get(backend, "VR360A_")
         prefix = {VR360_A: vr360_prefix, CONTEXT_STAGE: "VACE_", REFERENCE_STAGE: "PlateOnly_"}.get(s["stage_version"], "Stage_")
         suffix = prefix + suffix
     if curvature:
@@ -950,6 +970,23 @@ def transcode(key, s):
             partial.unlink(missing_ok=True)
 
 
+def claim_next_job():
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if queue_paused(c):
+            return None
+        row = c.execute(
+            "SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1"
+        ).fetchone()
+        if row:
+            c.execute("DELETE FROM job_progress WHERE job=?", (row["id"],))
+            c.execute(
+                "UPDATE jobs SET status='running',stage='探测素材',updated=? WHERE id=?",
+                (time.time(), row["id"]),
+            )
+        return row
+
+
 def worker():
     with FileLock(STATE / "worker.lock", timeout=0):
         with db() as c:
@@ -957,17 +994,7 @@ def worker():
                 "UPDATE jobs SET status='interrupted',stage='上次运行中断' WHERE status='running'"
             )
         while True:
-            with db() as c:
-                c.execute("BEGIN IMMEDIATE")
-                row = c.execute(
-                    "SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1"
-                ).fetchone()
-                if row:
-                    c.execute("DELETE FROM job_progress WHERE job=?", (row["id"],))
-                    c.execute(
-                        "UPDATE jobs SET status='running',stage='探测素材',updated=? WHERE id=?",
-                        (time.time(), row["id"]),
-                    )
+            row = claim_next_job()
             if not row:
                 time.sleep(1)
                 continue

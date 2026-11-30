@@ -40,10 +40,21 @@ Windows 默认目录为 `.runtime/models/ltx25`，容器为 `/models/ltx25`。�
 | 相对路径 | 来源 |
 | --- | --- |
 | `models/diffusion_models/LTX-2.5-Distilled-Q4_K_M.gguf` | [Abiray Q4_K_M](https://huggingface.co/Abiray/LTX-2.5-Distilled-GGUF/blob/main/LTX-2.5-Distilled-Q4_K_M.gguf) |
+| `models/diffusion_models/ltx-2.5-22b-distilled-transformer-w4a8.safetensors` | [neuregex W4A8](https://huggingface.co/neuregex/LTX-2.5-w4a8-comfy/blob/3ed7991ccda2b07db86e9ba197e2049fde768070/diffusion_models/ltx-2.5-22b-distilled-transformer-w4a8.safetensors)。可选，安装后可在模型菜单选择。 |
 | `models/text_encoders/gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors` | [Gemma 4 NVFP4](https://huggingface.co/Deadshot699/ltx-2.5-gemma4-12b-comfy-nvfp4/tree/main) |
 | `models/vae/ltx-2.5-video-vae-conv-bf16.safetensors` 和 `models/vae/ltx-2.5-audio-vae-bf16.safetensors` | [LTX‑2.5 VAE](https://huggingface.co/Lightricks/LTX-2.5/tree/main/vae) |
 | `gguf_nodes/` | [ComfyUI-GGUF 固定提交](https://github.com/city96/ComfyUI-GGUF/tree/6ea2651e7df66d7585f6ffee804b20e92fb38b8a)。该目录内应直接包含 `__init__.py`。 |
 | `models/loras/syfe-union-step05000.safetensors` | 下载 [SyFe 5000 步权重](https://huggingface.co/SyFeee/LTX-2.3-SyFe-Union-Control/tree/main/runs/union_control_bal/checkpoints) 后用此文件名保存。LTX‑2.3 和 2.5 共用，用于质量档。 |
+
+LTX‑2.5 Distilled Q4_K_M 和 LTX‑2.5 Distilled W4A8 各自提供快速档和质量档。先在模型菜单选择量化版本，再应用该模型的档位。快速档使用官方 Union（参考图宽高各 0.5×），质量档使用 SyFe Union（1.0×）和 RIFE 画外插帧。两个档位都是 24 fps、8 步和前半球画布。
+
+W4A8 使用 ComfyUI 原生量化加载。提示词编码、VAE 和降噪分阶段占用显存，主模型在每个窗口采样时全驻显存，完成采样后释放空间供 VAE 解码。任务日志的 `MMD_DIT_VRAM` 行记录每步已驻权重和设备显存。所需显存随画布、窗口帧数、Union 设置和其他进程变化。
+
+内置 W4A8 每个任务默认只编码一次提示词。内置 Q4_K_M 可设置 `MMD_LTX25_CONDITIONING_CACHE=1` 启用同样的任务级缓存。后续窗口读取原样保存的条件，文件随任务临时目录清理。保存或读取出错时会恢复逐窗口文本编码。可用 `MMD_LTX25_RESERVE_VRAM` 覆盖内置 GGUF worker 的 3 GiB 显存预留。[ComfyUI 条件保存与读取](https://github.com/Comfy-Org/ComfyUI/blob/0072b8680dd2db0b6d68c06f718fa33bd92a728c/comfy_extras/nodes_cond.py#L573-L693) · [显存预留参数](https://docs.comfy.org/development/comfyui-server/startup-flags#vram-memory)
+
+在主机内存紧张的环境中，可设置 `MMD_LTX25_DISABLE_PINNED_MEMORY=1`，让内置 LTX‑2.5 的 ComfyUI 关闭锁页内存。模型、采样和传输流数量仍按任务配置执行。
+
+任务日志的 `LTX25_WINDOW` 行记录窗口帧数、起点和总耗时。worker 可用 ComfyUI WebSocket 时，还会分别记录文本编码、采样、VAE 与写帧耗时。设置 `MMD_LTX25_WINDOW_TIMING=0` 可关闭单窗口计时。
 
 ### MiniMax H3
 

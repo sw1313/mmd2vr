@@ -39,6 +39,28 @@ class DirectorySubmissionTests(unittest.TestCase):
         )
         e.initialize()
 
+    def test_queue_pause_persists_and_resume_claims_the_oldest_job(self):
+        first = e.enqueue(self.src / "集合/a.mp4")
+        e.set_queue_paused(True)
+        e.initialize()
+        second = e.enqueue(self.src / "其他/b.mov")
+        self.assertIsNone(e.claim_next_job())
+        self.assertEqual(app.get_job(first)["status"], "queued")
+        self.assertEqual(app.get_job(second)["status"], "queued")
+
+        with e.FileLock(e.STATE / "worker.lock", timeout=0):
+            controls = app.queue_controls()
+            self.assertIn("队列已暂停", controls[0])
+            self.assertTrue(controls[2]["interactive"])
+            app.change_queue_pause(False)
+
+        self.assertEqual(e.claim_next_job()["id"], first)
+        self.assertEqual(app.get_job(first)["status"], "running")
+        e.set_queue_paused(True)
+        self.assertIsNone(e.claim_next_job())
+        self.assertEqual(app.get_job(first)["status"], "running")
+        self.assertEqual(app.get_job(second)["status"], "queued")
+
     def test_live_progress_switches_from_diffusion_to_stereo_writes(self):
         (e.STATE / "logs").mkdir()
         key = e.enqueue(self.src / "集合/a.mp4", mode="VR180 110°", auto_stage=True)
@@ -255,7 +277,7 @@ class DirectorySubmissionTests(unittest.TestCase):
     def test_ltx_quality_preset_persists_syfe_and_fast_reuses_official_defaults(self):
         with patch("vr360_options.ltx25_available", return_value=True), \
                 patch("vr360_options.syfe_union_path", return_value=Path("syfe.safetensors")):
-            for model in ("ltx2", "ltx25"):
+            for model in ("ltx2", "ltx25", "ltx25_w4a8"):
                 fast_model, fast = app.generation_profile("快速", model)
                 quality_model, quality = app.generation_profile("质量", model)
                 self.assertEqual((fast_model, quality_model), (model, model))
@@ -281,6 +303,8 @@ class DirectorySubmissionTests(unittest.TestCase):
             cases = (
                 ("ltx25", "质量", True, {}, True),
                 ("ltx25", "快速", True, {}, False),
+                ("ltx25_w4a8", "质量", True, {}, True),
+                ("ltx25_w4a8", "快速", True, {}, False),
                 ("ltx25", "质量", False, {}, False),
                 ("ltx25", "质量", True, {"steps": 12}, False),
                 ("ltx2", "质量", True, {}, False),
@@ -298,6 +322,15 @@ class DirectorySubmissionTests(unittest.TestCase):
                     )
                     saved = json.loads(app.get_job(job)["spec"])["vr360"]
                     self.assertIs(saved.get("rife_enabled", False), expected)
+                    if model in ("ltx25", "ltx25_w4a8"):
+                        self.assertEqual(saved["outpaint_model"], model)
+                        self.assertEqual((saved["generation_fps"], saved["steps"], saved["front_only"]),
+                                         (24, custom.get("steps", 8), True))
+                        union = "syfe" if preset == "质量" else "official"
+                        self.assertEqual(saved.get("union_variant", "official"), union)
+                        description = app.profile_description(preset, model, has_syfe=True)
+                        self.assertIn("W4A8" if model == "ltx25_w4a8" else "Q4_K_M", description)
+                        self.assertEqual("RIFE" in description, installed and preset == "质量")
 
     def test_h3_routing_and_inactive_parameters(self):
         for enabled in (False, True):

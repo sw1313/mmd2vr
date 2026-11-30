@@ -81,7 +81,8 @@ def graph(filename, seed):
 
 
 @contextlib.contextmanager
-def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False, gguf_nodes=None):
+def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False,
+           gguf_nodes=None, gguf_reserve_vram=3.0, disable_pinned_memory=False, w4a8_resident=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -127,7 +128,14 @@ def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False
     if h3:
         args.extend(["--disable-dynamic-vram", "--reserve-vram", "4.5"])
     if gguf_nodes is not None:
-        args.extend(["--disable-dynamic-vram", "--reserve-vram", "3.0"])
+        args.extend(["--disable-dynamic-vram", "--reserve-vram", str(gguf_reserve_vram)])
+    if disable_pinned_memory:
+        args.append("--disable-pinned-memory")
+    if w4a8_resident:
+        with (work / "custom_nodes" / nodes / "__init__.py").open("a", encoding="utf-8") as init:
+            init.write("\nfrom .w4a8_resident import MMDW4A8ResidentSampler\n"
+                       "NODE_CLASS_MAPPINGS['MMDW4A8ResidentSampler'] = MMDW4A8ResidentSampler\n")
+        args.extend(["--disable-dynamic-vram", "--disable-cuda-malloc", "--reserve-vram", "1"])
     if WEIGHTS or model_dirs:
         args.extend(["--base-directory", str(work)])
         config = work / "models.yaml"
@@ -146,7 +154,10 @@ def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False
     if vr360 and offload_streams is not None:
         args.extend(["--async-offload", str(offload_streams)])
     url = f"http://127.0.0.1:{port}"
-    proc = subprocess.Popen(args, cwd=COMFY)
+    env = None
+    if w4a8_resident:
+        env = {**os.environ, "PYTORCH_ALLOC_CONF": "expandable_segments:True"}
+    proc = subprocess.Popen(args, cwd=COMFY, env=env)
     try:
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:

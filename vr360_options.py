@@ -122,13 +122,18 @@ H3_CHECKPOINTS = {
     "h3_hq": "MiniMax-H3_FL2VA-NVFP4-HQ.safetensors",
 }
 MODEL_CHOICES = [("H3 FL2VA · NVFP4", "h3"), ("H3 FL2VA · NVFP4 HQ", "h3_hq"),
-                 ("LTX-2.3 · VR360", "ltx2"), ("LTX-2.5 · Distilled Q4_K_M", "ltx25")]
+                 ("LTX-2.3 · VR360", "ltx2"), ("LTX-2.5 · Distilled Q4_K_M", "ltx25"),
+                 ("LTX-2.5 · Distilled W4A8", "ltx25_w4a8")]
 LTX25_ASSETS = {
     "diffusion_models": "LTX-2.5-Distilled-Q4_K_M.gguf",
     "text_encoders": "gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors",
     "vae": "ltx-2.5-video-vae-conv-bf16.safetensors",
 }
 LTX25_AUDIO_VAE = "ltx-2.5-audio-vae-bf16.safetensors"
+LTX25_W4A8 = "ltx25_w4a8"
+LTX25_W4A8_CHECKPOINT = "ltx-2.5-22b-distilled-transformer-w4a8.safetensors"
+LTX25_W4A8_BYTES = 12520363000
+LTX25_MODELS = ("ltx25", LTX25_W4A8)
 
 
 def ltx25_path():
@@ -137,12 +142,21 @@ def ltx25_path():
     return Path(__file__).resolve().parent / ".runtime" / "models" / "ltx25"
 
 
-def ltx25_available():
+def ltx25_available(selection="ltx25"):
     home = ltx25_path()
-    return bool(home and all((home / "models" / directory / name).is_file()
-                             for directory, name in LTX25_ASSETS.items())
-                and (home / "models" / "vae" / LTX25_AUDIO_VAE).is_file()
-                and (home / "gguf_nodes" / "__init__.py").is_file())
+    if home is None:
+        return False
+    if not all((home / "models" / kind / name).is_file()
+               for kind, name in LTX25_ASSETS.items() if kind != "diffusion_models"):
+        return False
+    if not (home / "models" / "vae" / LTX25_AUDIO_VAE).is_file():
+        return False
+    diffusion = home / "models" / "diffusion_models"
+    if selection == LTX25_W4A8:
+        checkpoint = diffusion / LTX25_W4A8_CHECKPOINT
+        return checkpoint.is_file() and checkpoint.stat().st_size == LTX25_W4A8_BYTES
+    return ((diffusion / LTX25_ASSETS["diffusion_models"]).is_file()
+            and (home / "gguf_nodes" / "__init__.py").is_file())
 
 
 def syfe_union_path():
@@ -155,7 +169,8 @@ def syfe_union_path():
 
 
 def available_model_choices():
-    builtins = list(MODEL_CHOICES) if ltx25_available() else [item for item in MODEL_CHOICES if item[1] != "ltx25"]
+    builtins = [item for item in MODEL_CHOICES
+                if item[1] not in LTX25_MODELS or ltx25_available(item[1])]
     root = custom_models_root()
     if not root.is_dir():
         return builtins
@@ -507,10 +522,11 @@ def style_options(values, manifest=None):
         values.pop("h3_checkpoint", None)
     else:
         backend = selection
-    if backend not in (*H3_CHECKPOINTS, "ltx2", "ltx25"):
+    if backend not in (*H3_CHECKPOINTS, "ltx2", *LTX25_MODELS):
         raise ValueError("无效的扩画模型")
-    if backend == "ltx25" and manifest is None and not ltx25_available():
-        raise ValueError("本服务缺少 LTX-2.5 Q4_K_M、配套权重或 GGUF 加载器")
+    if backend in LTX25_MODELS and not ltx25_available(backend) and manifest is None:
+        label = "W4A8" if backend == LTX25_W4A8 else "Q4_K_M"
+        raise ValueError(f"本服务缺少 LTX-2.5 {label} 或所需配套文件")
     controls = dict(CONTROLS)
     checkpoint = values.pop("h3_checkpoint", H3_CHECKPOINTS.get(backend))
     if backend in H3_CHECKPOINTS:
@@ -527,8 +543,8 @@ def style_options(values, manifest=None):
     if unknown:
         raise ValueError(f"未知扩画参数 {sorted(unknown)}")
     result = {"outpaint_model": "h3"} if backend in H3_CHECKPOINTS else {}
-    if backend == "ltx25":
-        result["outpaint_model"] = "ltx25"
+    if backend in LTX25_MODELS:
+        result["outpaint_model"] = backend
     if backend in H3_CHECKPOINTS and checkpoint != H3_CHECKPOINTS["h3"]:
         result["h3_checkpoint"] = checkpoint
     for key, (label, default, low, high, _) in controls.items():
@@ -559,7 +575,7 @@ def style_options(values, manifest=None):
             or result.get("window_overlap", 0) >= result.get("window_frames", 1)
             or (result.get("split_shots") and result.get("window_overlap", 0) >= result.get("opening_window_frames", 1))):
         raise ValueError("窗口重叠帧数必须小于窗口上限")
-    if rife_enabled and backend == "ltx25" and manifest is None and result.get("union_variant") == "syfe":
+    if rife_enabled and backend in LTX25_MODELS and manifest is None and result.get("union_variant") == "syfe":
         if not rife_available():
             raise ValueError("本服务缺少 RIFE 4.9 权重或配套实现")
         result["rife_enabled"] = True

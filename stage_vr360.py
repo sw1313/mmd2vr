@@ -26,10 +26,12 @@ from vr360_guides import BackgroundExtension, choose
 from vr360_rim import SmoothRim
 from vr360_order import has_late_reference, opening_order, reverse_guide
 from vr360_options import DEFAULT_PROMPT, LTX25_ASSETS, LTX25_AUDIO_VAE, LTX_FRONT_WIDTH, ltx25_available, ltx25_path
+from vr360_options import LTX25_MODELS, LTX25_W4A8, LTX25_W4A8_CHECKPOINT
 from vr360_options import (
     CUSTOM_ASSET_DIRS, LTX_DEFAULT_WINDOW_FRAMES, custom_model_files, gguf_loader_path, model_file_versions, syfe_union_path,
 )
 from vr360_finish import ExteriorFinish
+from vr360_prompt import PromptError, durations, execute_prompt
 from vr360_union import People, add_guide, load_depth, write_depth
 
 
@@ -227,15 +229,68 @@ def apply_inference_controls(graph, uid, options):
                 graph[key]["inputs"]["width"] = LTX_FRONT_WIDTH
 
 
-def configure_ltx25(graph, prompt):
-    graph["1"] = {"class_type": "UnetLoaderGGUF",
-                  "inputs": {"unet_name": LTX25_ASSETS["diffusion_models"]}}
+CONDITIONING_FILE = "mmd-ltx25-conditioning.safetensors"
+
+
+def ltx25_text_graph(prompt):
+    return {
+        "clip": {"class_type": "CLIPLoader", "inputs": {
+            "clip_name": LTX25_ASSETS["text_encoders"], "type": "ltxv", "device": "default",
+        }},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": prompt}},
+    }
+
+
+def prepare_ltx25_conditioning(instance, tmp, prompt, *, profile, destination):
+    graph = ltx25_text_graph(prompt)
+    graph["save"] = {"class_type": "SaveConditioning", "inputs": {
+        "conditioning": ["7", 0], "filename_prefix": "conditioning-cache/ltx25",
+    }}
+    began = time.perf_counter()
+    try:
+        _, measured = execute_prompt(instance, graph, requests, profile=profile)
+        source, = (tmp / "conditioning-cache").glob("ltx25_*.safetensors")
+        size = source.stat().st_size
+        if size == 0:
+            raise OSError("empty conditioning")
+        source.replace(destination)
+    except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
+        print(f"LTX‑2.5 文本条件缓存准备失败，使用原编码流程：{error}", flush=True)
+        return
+    print("LTX25_CONDITIONING " + json.dumps({
+        "seconds": round(time.perf_counter() - began, 3),
+        "bytes": size,
+        "node_seconds": durations(measured),
+    }), flush=True)
+
+
+def cache_w4a8_conditioning(tmp, directories, opts):
+    text_work = tmp / "encode-only"
+    try:
+        text_work.mkdir()
+        with stage_model.server(text_work, model_dirs=directories, vr360=True,
+                                offload_streams=opts.get("offload_streams"),
+                                disable_pinned_memory=True) as text_server:
+            prepare_ltx25_conditioning(
+                text_server, text_work, opts["prompt"], profile=True,
+                destination=tmp / "embeddings" / CONDITIONING_FILE,
+            )
+    except (OSError, RuntimeError, requests.RequestException) as error:
+        print(f"LTX‑2.5 文本条件预编码服务失败，使用原编码流程：{error}", flush=True)
+
+
+def configure_ltx25(graph, prompt, *, w4a8=False):
+    if w4a8:
+        graph["1"] = {"class_type": "UNETLoader", "inputs": {
+            "unet_name": LTX25_W4A8_CHECKPOINT, "weight_dtype": "default",
+        }}
+        graph["20"]["class_type"] = "MMDW4A8ResidentSampler"
+    else:
+        graph["1"] = {"class_type": "UnetLoaderGGUF",
+                      "inputs": {"unet_name": LTX25_ASSETS["diffusion_models"]}}
     graph["3"]["inputs"]["vae_name"] = LTX25_ASSETS["vae"]
     graph["4"]["inputs"]["vae_name"] = LTX25_AUDIO_VAE
-    graph["clip"] = {"class_type": "CLIPLoader", "inputs": {
-        "clip_name": LTX25_ASSETS["text_encoders"], "type": "ltxv", "device": "default",
-    }}
-    graph["7"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": prompt}}
+    graph.update(ltx25_text_graph(prompt))
 
 
 def configure_custom_ltx(graph, manifest, prompt):
@@ -260,7 +315,7 @@ def configure_custom_ltx(graph, manifest, prompt):
 
 
 def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None):
-    url, proc = instance
+    began = time.perf_counter()
     graph = json.loads((engine.ROOT / "vr360_graph.json").read_text())
     graph["2"]["inputs"]["lora_name"] = checkpoint
     graph["10"]["inputs"]["file"] = guide.name
@@ -284,8 +339,8 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
             graph["23"] = {"class_type":"VAEDecode","inputs":{"samples":["22",2],"vae":["3",0]}}
         if manifest := options.get("custom_model"):
             configure_custom_ltx(graph, manifest, options["prompt"])
-        elif options.get("outpaint_model") == "ltx25":
-            configure_ltx25(graph, options["prompt"])
+        elif options.get("outpaint_model") in LTX25_MODELS:
+            configure_ltx25(graph, options["prompt"], w4a8=options["outpaint_model"] == LTX25_W4A8)
         elif options["prompt"] != DEFAULT_PROMPT or not (Path(model_dirs()["embeddings"]) / "vr.safetensors").is_file():
             graph["clip"] = {"class_type":"DualCLIPLoader","inputs":{
                 "clip_name1":"gemma_3_12B_it_fp4_mixed.safetensors",
@@ -295,25 +350,33 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
         add_guide(graph, uid, options)
     if options:
         apply_inference_controls(graph, uid, options)
-    response = requests.post(url + "/prompt", json={"prompt": graph}, timeout=30)
-    if not response.ok:
-        raise RuntimeError(response.text[:3000])
-    job = response.json()["prompt_id"]
-    start = time.monotonic()
-    while proc.poll() is None and time.monotonic() - start < 3600:
-        item = requests.get(url + "/history/" + job, timeout=25).json().get(job)
-        if item:
-            if item["status"]["status_str"] != "success":
-                raise RuntimeError(str(item["status"]["messages"])[-2500:])
-            files = [
-                tmp / f["subfolder"] / f["filename"]
-                for f in item["outputs"]["24"]["images"]
-            ]
-            if len(files) != frames:
-                raise ValueError(f"VR360 输出 {len(files)} 帧，预期 {frames}")
-            return files
-        time.sleep(1)
-    raise RuntimeError("VR360 推理服务退出或超时")
+    builtin = options and options.get("outpaint_model") in LTX25_MODELS and not options.get("custom_model")
+    profile = builtin and os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1"
+    cache = tmp / "embeddings" / CONDITIONING_FILE
+    cached = builtin and "clip" in graph and cache.is_file()
+    if cached:
+        text_nodes = {key: graph.pop(key) for key in ("clip", "7")}
+        graph["7"] = {"class_type": "ConditioningLoader", "inputs": {"conditioning_name": CONDITIONING_FILE}}
+    try:
+        item, measured = execute_prompt(instance, graph, requests, profile=profile)
+    except PromptError as error:
+        if not cached or "7" not in error.nodes:
+            raise
+        print("LTX‑2.5 文本条件读入失败，恢复原编码流程", flush=True)
+        cache.unlink(missing_ok=True)
+        graph.update(text_nodes)
+        cached = False
+        item, measured = execute_prompt(instance, graph, requests, profile=profile)
+    files = [tmp / f["subfolder"] / f["filename"] for f in item["outputs"]["24"]["images"]]
+    if len(files) != frames:
+        raise ValueError(f"VR360 输出 {len(files)} 帧，预期 {frames}")
+    if profile:
+        print("LTX25_WINDOW " + json.dumps({
+            "window": uid, "frames": frames, "conditioning_file": bool(cached),
+            "seconds": round(time.perf_counter() - began, 3), "started_monotonic": round(began, 3),
+            "node_seconds": durations(measured, cached=cached),
+        }), flush=True)
+    return files
 
 
 def windows(first, stop, rate, fps, opts):
@@ -593,7 +656,9 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
     opts = spec["vr360"]
     # Jobs submitted before checkpoint selection used step 7000.
     h3 = opts.get("outpaint_model") == "h3"
-    ltx25 = opts.get("outpaint_model") == "ltx25"
+    backend = opts.get("outpaint_model")
+    ltx25 = backend in LTX25_MODELS
+    w4a8 = backend == LTX25_W4A8
     directories = model_dirs()
     gguf_nodes = None
     manifest = opts.get("custom_model")
@@ -617,17 +682,23 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
             directories["loras"] += "\n" + str(syfe_weights.parent)
             print("SyFe Union · 1.0× 参考分辨率", flush=True)
         if ltx25 and not manifest:
-            if not ltx25_available():
-                raise RuntimeError("LTX-2.5 Q4_K_M 权重或 GGUF 加载器未安装")
+            if not ltx25_available(backend):
+                label = "W4A8" if w4a8 else "Q4_K_M"
+                raise RuntimeError(f"LTX-2.5 {label} 权重或配套文件未安装")
             home = ltx25_path()
             for key in LTX25_ASSETS:
                 directories[key] = str(home / "models" / key)
-            gguf_nodes = home / "gguf_nodes"
-            print("LTX-2.5 Distilled Q4_K_M", flush=True)
+            if w4a8:
+                print("LTX-2.5 W4A8 · 采样全驻", flush=True)
+            else:
+                gguf_nodes = home / "gguf_nodes"
+                print("LTX-2.5 Distilled Q4_K_M", flush=True)
         if manifest:
             opts = dict(opts, outpaint_checkpoint=manifest["assets"]["outpaint_lora"])
         checkpoint = opts.setdefault("outpaint_checkpoint", "360vroutpaint_v2_step07000.safetensors")
         print(f"VR360 A 扩画权重 {checkpoint}", flush=True)
+        if w4a8 and opts.get("union_enabled") and opts.get("union_variant", "official") == "official":
+            print("官方 Union · 0.5× 参考分辨率", flush=True)
         if opts.get("front_only"):
             print(f"LTX 前半球推理 {LTX_FRONT_WIDTH}×640（左右各留 18°）", flush=True)
     if manifest:
@@ -684,14 +755,36 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
             prepare_controls(path, tmp, geom, edges, rate, opts, warps)
         del portrait
         controls_ready = time.perf_counter()
+        cache_conditioning = ltx25 and not manifest and (
+            w4a8 or os.getenv("MMD_LTX25_CONDITIONING_CACHE", "0") == "1"
+        )
+        if cache_conditioning:
+            embeddings = tmp / "embeddings"
+            embeddings.mkdir()
+            directories["embeddings"] = str(embeddings) + "\n" + directories["embeddings"]
+        reserve = os.getenv("MMD_LTX25_RESERVE_VRAM") if ltx25 and not manifest else None
+        server_opts = {"gguf_nodes": gguf_nodes} if gguf_nodes else {}
+        if reserve is not None:
+            server_opts["gguf_reserve_vram"] = float(reserve)
+        if ltx25 and not manifest and os.getenv("MMD_LTX25_DISABLE_PINNED_MEMORY") == "1":
+            server_opts["disable_pinned_memory"] = True
+        if w4a8:
+            server_opts.update(w4a8_resident=True, disable_pinned_memory=True)
+            cache_w4a8_conditioning(tmp, directories, opts)
         with (
             stage_model.server(tmp, model_dirs=directories, vr360=True, offload_streams=opts.get("offload_streams"),
-                               h3=h3, **({"gguf_nodes": gguf_nodes} if gguf_nodes else {})) as instance,
+                               h3=h3, **server_opts) as instance,
             capture(path) as cap,
             capture(path) as guide_cap,
             ThreadPoolExecutor(max_workers=1) as pool,
             writer(mono, 640, 640, rate, LOSSLESS) as out,
         ):
+            if cache_conditioning and not w4a8:
+                prepare_ltx25_conditioning(
+                    instance, tmp, opts["prompt"],
+                    profile=os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1",
+                    destination=tmp / "embeddings" / CONDITIONING_FILE,
+                )
             prepared = prefetch_windows(pool, instance, tmp, guide_cap, geom, warps, edges, rate, opts)
             for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
                 render_shot(
