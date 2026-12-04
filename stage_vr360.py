@@ -25,14 +25,16 @@ import stage_model
 from vr360_guides import BackgroundExtension, choose
 from vr360_rim import SmoothRim
 from vr360_order import has_late_reference, opening_order, reverse_guide
+from vr360_prompt import PromptError, durations, execute_prompt
 from vr360_options import DEFAULT_PROMPT, LTX25_ASSETS, LTX25_AUDIO_VAE, LTX_FRONT_WIDTH, ltx25_available, ltx25_path
 from vr360_options import LTX25_MODELS, LTX25_W4A8, LTX25_W4A8_CHECKPOINT
 from vr360_options import (
-    CUSTOM_ASSET_DIRS, LTX_DEFAULT_WINDOW_FRAMES, custom_model_files, gguf_loader_path, model_file_versions, syfe_union_path,
+    CUSTOM_ASSET_DIRS, LTX_DEFAULT_WINDOW_FRAMES, SYFE_UNION, custom_model_files,
+    gguf_loader_path, model_file_versions, optimization_default, syfe_union_path,
 )
+from vr360_resume import restore_window, store_window
 from vr360_finish import ExteriorFinish
-from vr360_prompt import PromptError, durations, execute_prompt
-from vr360_union import People, add_guide, load_depth, write_depth
+from vr360_union import UNION_MODEL, People, add_guide, load_depth, write_depth
 
 
 def model_dirs():
@@ -195,7 +197,8 @@ def source_weights(geom, options):
     inside, outside = options["source_mask_inside"], options["source_mask_outside"]
     weights = outside + (inside - outside) * coverage
     if options.get("front_only"):
-        weights = weights[:, 8:32]
+        left = (1280 - LTX_FRONT_WIDTH) // (2 * 32)
+        weights = weights[:, left:left + LTX_FRONT_WIDTH // 32]
     return weights
 
 
@@ -290,7 +293,10 @@ def configure_ltx25(graph, prompt, *, w4a8=False):
                       "inputs": {"unet_name": LTX25_ASSETS["diffusion_models"]}}
     graph["3"]["inputs"]["vae_name"] = LTX25_ASSETS["vae"]
     graph["4"]["inputs"]["vae_name"] = LTX25_AUDIO_VAE
-    graph.update(ltx25_text_graph(prompt))
+    graph["clip"] = {"class_type": "CLIPLoader", "inputs": {
+        "clip_name": LTX25_ASSETS["text_encoders"], "type": "ltxv", "device": "default",
+    }}
+    graph["7"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": prompt}}
 
 
 def configure_custom_ltx(graph, manifest, prompt):
@@ -350,6 +356,10 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
         add_guide(graph, uid, options)
     if options:
         apply_inference_controls(graph, uid, options)
+    window_cache = options.get("_window_cache") if options else None
+    signature, saved = restore_window(window_cache, graph, uid, frames, tmp)
+    if saved is not None:
+        return saved
     builtin = options and options.get("outpaint_model") in LTX25_MODELS and not options.get("custom_model")
     profile = builtin and os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1"
     cache = tmp / "embeddings" / CONDITIONING_FILE
@@ -370,6 +380,9 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
     files = [tmp / f["subfolder"] / f["filename"] for f in item["outputs"]["24"]["images"]]
     if len(files) != frames:
         raise ValueError(f"VR360 输出 {len(files)} 帧，预期 {frames}")
+    if signature is not None:
+        size = graph["12"]["inputs"]
+        store_window(window_cache, uid, signature, files, (size["width"], size["height"]))
     if profile:
         print("LTX25_WINDOW " + json.dumps({
             "window": uid, "frames": frames, "conditioning_file": bool(cached),
@@ -546,14 +559,25 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     return (files[::-1] if reverse else files), source
 
 
-def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts):
+def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts, *, barriers=None):
     # Keep exactly one inference in flight while the preceding window is composited.
+    def generate(shot, start, ids):
+        if barriers is None:
+            return generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
+        try:
+            barriers.before_generate(shot, start)
+            result = generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
+        except BaseException:
+            barriers.fail()
+            raise
+        barriers.after_generate(shot, start)
+        return result
+
     pending = None
     for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
         for start, _, ids in windows(first, stop, rate, opts["generation_fps"], opts):
             ready = pending.result() if pending is not None else None
-            pending = pool.submit(generate_window, instance, tmp, cap, geom, warps.get(shot),
-                                  shot, start, ids, opts)
+            pending = pool.submit(generate, shot, start, ids)
             if ready is not None:
                 yield ready
     if pending is not None:
@@ -597,17 +621,12 @@ def render_shot(
         bgs = []
         for k, file in enumerate(files):
             image = read_panorama(file)
-            if finish is not None:
-                image = finish.apply(image)
-            bg = cv.remap(
+            bg = finish.project(image) if finish is not None else cv.remap(
                 image, geom.sx, geom.sy, cv.INTER_CUBIC, borderMode=cv.BORDER_WRAP
             )
             if k + start in previous:
                 alpha = (k + 1) / (overlap + 1)
-                if temporal is None:
-                    bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
-                else:
-                    bg = temporal.overlap(previous[k + start], bg, alpha)
+                bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
             bgs.append(bg)
             file.unlink()
         previous = {
@@ -646,8 +665,47 @@ def render_shot(
             break
 
 
-def render(work, key, eye, angle, rate, *, temporal_mode="original"):
-    from vr360_stereo import finish
+def render_projection(plan, *, produce):
+    from vr360_contour import render
+
+    render(json.loads(plan.read_bytes()), produce=produce)
+
+
+def window_cache_weights(opts):
+    if opts.get("outpaint_model") == "h3":
+        from vr360_h3 import graph
+
+        nodes = graph(opts, "window")
+        weights = [("diffusion_models", nodes["8"]["inputs"]["unet_name"]),
+                   ("vae", nodes["6"]["inputs"]["vae_name"]),
+                   ("text_encoders", nodes["7"]["inputs"]["clip_name"])]
+        if opts["h3_union"]:
+            weights.append(("model_patches", nodes["15"]["inputs"]["name"]))
+        return weights
+
+    nodes = json.loads((engine.ROOT / "vr360_graph.json").read_text())
+    weights = [("loras", opts["outpaint_checkpoint"])]
+    if opts.get("outpaint_model") in LTX25_MODELS:
+        configure_ltx25(nodes, opts["prompt"], w4a8=opts["outpaint_model"] == LTX25_W4A8)
+        weights.append(("text_encoders", nodes["clip"]["inputs"]["clip_name"]))
+    elif (opts.get("prompt", DEFAULT_PROMPT) == DEFAULT_PROMPT
+          and (Path(model_dirs()["embeddings"]) / nodes["7"]["inputs"]["conditioning_name"]).is_file()):
+        weights.append(("embeddings", nodes["7"]["inputs"]["conditioning_name"]))
+    else:
+        weights.extend(("text_encoders", name) for name in (
+            "gemma_3_12B_it_fp4_mixed.safetensors", "ltx-2.3_text_projection_bf16.safetensors",
+        ))
+    weights.extend((("diffusion_models", nodes["1"]["inputs"]["unet_name"]),
+                    ("vae", nodes["3"]["inputs"]["vae_name"])))
+    if opts.get("joint_audio", True):
+        weights.append(("vae", nodes["4"]["inputs"]["vae_name"]))
+    if opts.get("union_enabled"):
+        weights.append(("loras", SYFE_UNION if opts.get("union_variant") == "syfe" else UNION_MODEL))
+    return weights
+
+
+def render(work, key, eye, angle, rate, projection=None, *, live_projection=None):
+    from vr360_stereo import finish, prepare_observations_while_sampling, stream_layers
 
     with engine.db() as db:
         spec = json.loads(
@@ -662,11 +720,6 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
     directories = model_dirs()
     gguf_nodes = None
     manifest = opts.get("custom_model")
-    custom_paths = {}
-    if manifest:
-        custom_paths = custom_model_files(manifest["id"], manifest["assets"])
-        if model_file_versions(custom_paths) != manifest["versions"]:
-            raise ValueError("自定义模型权重已在入队后变更，请重新提交任务")
     if h3:
         import vr360_h3
         opts = dict(opts, window_frames=opts["h3_window"], window_overlap=opts["h3_overlap"])
@@ -686,22 +739,24 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
                 label = "W4A8" if w4a8 else "Q4_K_M"
                 raise RuntimeError(f"LTX-2.5 {label} 权重或配套文件未安装")
             home = ltx25_path()
-            for key in LTX25_ASSETS:
-                directories[key] = str(home / "models" / key)
+            for kind in LTX25_ASSETS:
+                directories[kind] = str(home / "models" / kind)
             if w4a8:
                 print("LTX-2.5 W4A8 · 采样全驻", flush=True)
             else:
                 gguf_nodes = home / "gguf_nodes"
                 print("LTX-2.5 Distilled Q4_K_M", flush=True)
-        if manifest:
-            opts = dict(opts, outpaint_checkpoint=manifest["assets"]["outpaint_lora"])
         checkpoint = opts.setdefault("outpaint_checkpoint", "360vroutpaint_v2_step07000.safetensors")
         print(f"VR360 A 扩画权重 {checkpoint}", flush=True)
         if w4a8 and opts.get("union_enabled") and opts.get("union_variant", "official") == "official":
             print("官方 Union · 0.5× 参考分辨率", flush=True)
         if opts.get("front_only"):
-            print(f"LTX 前半球推理 {LTX_FRONT_WIDTH}×640（左右各留 18°）", flush=True)
+            margin = (LTX_FRONT_WIDTH - 640) * 180 / 1280
+            print(f"LTX 前半球推理 {LTX_FRONT_WIDTH}×640（左右各留 {margin:g}°）", flush=True)
     if manifest:
+        custom_paths = custom_model_files(manifest["id"], manifest["assets"])
+        if model_file_versions(custom_paths) != manifest["versions"]:
+            raise ValueError("自定义模型权重已在入队后变更，请重新提交任务")
         custom_dirs = {CUSTOM_ASSET_DIRS[role]: str(path.parent) for role, path in custom_paths.items()}
         if opts.get("union_enabled"):
             custom_dirs["loras"] += "\n" + directories["loras"]
@@ -712,6 +767,15 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
                 raise FileNotFoundError("自定义 LTX 模型缺少 GGUF 加载器")
             gguf_nodes = loader.parent
         print(f"自定义扩画模型 {manifest['label']}", flush=True)
+    if not manifest and optimization_default("window_resume"):
+        from vr360_resume import WindowCache, job_directory, runtime_signature
+
+        try:
+            identity = runtime_signature(engine.ROOT, stage_model.COMFY, stage_model.python_for_model(h3),
+                                         directories, window_cache_weights(opts), h3=h3, gguf_nodes=gguf_nodes)
+            opts["_window_cache"] = WindowCache(job_directory(engine.STATE, key), identity)
+        except (OSError, ValueError) as error:
+            print(f"VR360 窗口检查点不可用：{error}", flush=True)
     cv.setNumThreads(2)
     profile = h3 and os.environ.get("MMD_H3_PROFILE") == "1"
     began = time.perf_counter()
@@ -720,15 +784,10 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
         *size, angle, spec.get("curvature", 0), spec.get("keep_center", False)
     )
     temporal = None
-    if opts.get("rife_enabled") and ltx25 and not manifest:
+    if opts.get("rife_enabled") and ltx25:
         from vr360_rife import RifeExteriorTemporal
         temporal = RifeExteriorTemporal(geom.outer)
         print("RIFE 4.9 · 画外运动区域补帧", flush=True)
-    elif temporal_mode != "original":
-        from vr360_temporal import ExteriorTemporal
-        if h3:
-            raise ValueError("Exterior temporal benchmark only supports LTX")
-        temporal = ExteriorTemporal(geom.outer, temporal_mode)
     if h3:
         geom.fisheye = vr360_h3.Fisheye(geom, angle, opts["h3_size"])
     warps = (
@@ -736,8 +795,24 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
         if opts["match_stage"]
         else {}
     )
-    rim = SmoothRim(geom.outer) if opts["seam_luma"] else None
+    preserve_contrast = optimization_default("seam_preserve_contrast")
+    rim = SmoothRim(geom.outer, preserve_contrast=preserve_contrast) if opts["seam_luma"] else None
     mono = work / "vr360-mono.mkv"
+    observation_cache = None
+    live = None
+    early_observations = w4a8 and opts["observed_edges"] and os.getenv("MMD_STEREO_OBSERVATIONS_EARLY") == "1"
+    native_live = False
+    if (live_projection is None and projection is not None
+            and not early_observations and optimization_default("guarded_projection")):
+        from functools import partial
+        from vr360_live_projection import guarded_projection, parallel_window_limit
+
+        limit = parallel_window_limit(geom, edges, rate, opts, windows, resident=w4a8)
+        if limit is None:
+            print("本任务的窗口负载超出并行范围，使用串行流式投影", flush=True)
+        else:
+            native_live = True
+            live_projection = partial(guarded_projection, windows=windows, limit=limit)
     with tempfile.TemporaryDirectory(dir=work) as temp:
         tmp = Path(temp)
         portrait = None
@@ -762,36 +837,39 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
             embeddings = tmp / "embeddings"
             embeddings.mkdir()
             directories["embeddings"] = str(embeddings) + "\n" + directories["embeddings"]
+            if w4a8:
+                cache_w4a8_conditioning(tmp, directories, opts)
+        conditions_ready = time.perf_counter()
         reserve = os.getenv("MMD_LTX25_RESERVE_VRAM") if ltx25 and not manifest else None
-        server_opts = {"gguf_nodes": gguf_nodes} if gguf_nodes else {}
-        if reserve is not None:
-            server_opts["gguf_reserve_vram"] = float(reserve)
-        if ltx25 and not manifest and os.getenv("MMD_LTX25_DISABLE_PINNED_MEMORY") == "1":
-            server_opts["disable_pinned_memory"] = True
-        if w4a8:
-            server_opts.update(w4a8_resident=True, disable_pinned_memory=True)
-            cache_w4a8_conditioning(tmp, directories, opts)
+        disable_pinned = w4a8 or (ltx25 and not manifest and os.getenv("MMD_LTX25_DISABLE_PINNED_MEMORY") == "1")
+
         with (
+            (prepare_observations_while_sampling(work, edges, rate, opts) if early_observations
+             else contextlib.nullcontext()) as resolve_observations,
             stage_model.server(tmp, model_dirs=directories, vr360=True, offload_streams=opts.get("offload_streams"),
-                               h3=h3, **server_opts) as instance,
+                               h3=h3, gguf_nodes=gguf_nodes, w4a8_resident=w4a8,
+                               disable_pinned_memory=disable_pinned, overlap_projection=native_live,
+                               gguf_reserve_vram=float(reserve) if reserve is not None else 3.0) as instance,
             capture(path) as cap,
             capture(path) as guide_cap,
             ThreadPoolExecutor(max_workers=1) as pool,
             writer(mono, 640, 640, rate, LOSSLESS) as out,
+            (live_projection(out, work, mono, geom, edges, rate, opts, projection)
+             if live_projection is not None and projection is not None and not early_observations
+             else contextlib.nullcontext()) as live,
         ):
             if cache_conditioning and not w4a8:
-                prepare_ltx25_conditioning(
-                    instance, tmp, opts["prompt"],
-                    profile=os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1",
-                    destination=tmp / "embeddings" / CONDITIONING_FILE,
-                )
-            prepared = prefetch_windows(pool, instance, tmp, guide_cap, geom, warps, edges, rate, opts)
+                prepare_ltx25_conditioning(instance, tmp, opts["prompt"],
+                                           profile=os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1",
+                                           destination=tmp / "embeddings" / CONDITIONING_FILE)
+            prepared = prefetch_windows(pool, instance, tmp, guide_cap, geom, warps, edges, rate, opts,
+                                        barriers=getattr(live, "window_barriers", None) if native_live else None)
             for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
                 render_shot(
                     instance,
                     tmp,
                     cap,
-                    out,
+                    live if live is not None else out,
                     geom,
                     rim,
                     warps.get(shot),
@@ -802,12 +880,39 @@ def render(work, key, eye, angle, rate, *, temporal_mode="original"):
                     opts,
                     prepared, temporal=temporal,
                 )
+            if resolve_observations is not None:
+                observation_cache = resolve_observations()
     mono_ready = time.perf_counter()
-    finish(work, mono, geom, edges, rate, opts)
+    with observation_cache.open("rb") if observation_cache else contextlib.nullcontext() as observations:
+        if projection is not None and (live is None or not live.completed):
+            engine.set_stage(key, "双眼合成、VR180 投影与封装", 4, edges[-1])
+            try:
+                def produce(writer):
+                    stream_layers(writer, work, mono, geom, edges, rate, opts, prepared=observations)
+
+                render_projection(projection, produce=produce)
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+                print(f"流式 VR180 投影不可用，使用中间文件重做合成：{error}", flush=True)
+                if observations is not None:
+                    observations.seek(0)
+                projection = None
+        if projection is None:
+            engine.set_stage(key, "双眼补边与细节合成", 4, edges[-1])
+
+            def report(frame):
+                print(f"VR180 双眼合成 frame={frame}", flush=True)
+
+            finish(work, mono, geom, edges, rate, opts, prepared=observations, progress=report)
     if profile:
         print("H3_STAGE " + json.dumps(dict(
             guides=controls_ready-began, inference_and_mono=mono_ready-controls_ready,
             stereo_and_detail=time.perf_counter()-mono_ready, shot_edges=edges,
+        )), flush=True)
+    elif ltx25 and os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1":
+        print("LTX25_STAGE " + json.dumps(dict(
+            guides=round(controls_ready-began, 3), conditioning=round(conditions_ready-controls_ready, 3),
+            inference_and_mono=round(mono_ready-conditions_ready, 3), streamed_projection=projection is not None,
+            stereo_and_detail=round(time.perf_counter()-mono_ready, 3), shot_edges=edges,
         )), flush=True)
 
 
@@ -818,4 +923,5 @@ if __name__ == "__main__":
         int(sys.argv[3]),
         int(sys.argv[4]),
         Fraction(sys.argv[5]),
+        Path(sys.argv[6]) if len(sys.argv) > 6 else None,
     )

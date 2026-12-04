@@ -19,6 +19,16 @@ def curvature_maps(
     directory, w, h, angle, eye, curvature, keep_center=False, mask=False, hard_mask=False,
     view_zoom=1.0,
 ):
+    paths, _, _ = _curvature_maps(
+        directory, w, h, angle, eye, curvature, keep_center, mask, hard_mask, view_zoom,
+    )
+    return paths
+
+
+def _curvature_maps(
+    directory, w, h, angle, eye, curvature, keep_center, mask, hard_mask, view_zoom,
+    *, crop_foreground=False,
+):
     """Map delivery rays directly to the original screen and optional background."""
     half_fov = math.radians(angle / 2)
     fraction = curvature / 100
@@ -52,8 +62,17 @@ def curvature_maps(
         screen_x = np.tan(azimuth) / math.tan(half_fov)
     # remap takes integer sample locations. Sample a double-resolution Lanczos master.
     sx = np.clip(np.rint((screen_x + 1) * w - 0.5), 0, 2 * w - 1)
+    in_fov = np.abs(longitude) <= half_fov
+    top, bottom = 0, eye
+    if crop_foreground and np.any(in_fov):
+        max_elevation = np.arctan(half_height * np.max((vertical_scale / distance)[in_fov]))
+        first, stop = np.searchsorted(theta, (-max_elevation, max_elevation))
+        # Keep 4:2:0 alignment and room for the chroma downsampling filter.
+        top = max(0, (int(first) - 8) // 2 * 2)
+        bottom = min(eye, (int(stop) + 9) // 2 * 2)
     paths = [directory / "curve_x.pgm", directory / "curve_y.pgm"]
     header = f"P5\n{2 * eye} {eye}\n65535\n".encode("ascii")
+    foreground_header = f"P5\n{2 * eye} {bottom - top}\n65535\n".encode("ascii")
     from contextlib import ExitStack
 
     with ExitStack() as stack:
@@ -69,12 +88,12 @@ def curvature_maps(
                 by.write(header)
                 bg_x = np.clip(np.rint((longitude / np.pi + .5) * eye - .5), 0, eye - 1)
                 bg_x = np.concatenate((bg_x, bg_x + eye)).astype(">u2")
-        xf.write(header)
-        yf.write(header)
+        xf.write(foreground_header)
+        yf.write(foreground_header)
         for start in range(0, eye, 64):
             elevation = theta[start : start + 64, None]
             v = np.tan(elevation) * distance / (half_height * vertical_scale)
-            valid = (np.abs(longitude) <= half_fov) & (np.abs(v) <= 1)
+            valid = in_fov & (np.abs(v) <= 1)
             if mask:
                 # A narrow seam inside the support keeps the original center fully opaque.
                 margin = np.minimum(
@@ -89,19 +108,22 @@ def curvature_maps(
                         (1, 2),
                     ).tobytes()
                 )
-            sy = np.clip(np.rint((v + 1) * h - 0.5), 0, 2 * h - 1)
-            x = np.concatenate(
-                (np.where(valid, sx, 65535), np.where(valid, sx + 2 * w, 65535)), axis=1
-            )
-            y = np.tile(np.where(valid, sy, 65535), (1, 2))
-            xf.write(x.astype(">u2").tobytes())
-            yf.write(y.astype(">u2").tobytes())
+            active = slice(max(start, top) - start, min(start + len(elevation), bottom) - start)
+            if active.start < active.stop:
+                sy = np.clip(np.rint((v[active] + 1) * h - 0.5), 0, 2 * h - 1)
+                visible = valid[active]
+                x = np.concatenate(
+                    (np.where(visible, sx, 65535), np.where(visible, sx + 2 * w, 65535)), axis=1
+                )
+                y = np.tile(np.where(visible, sy, 65535), (1, 2))
+                xf.write(x.astype(">u2").tobytes())
+                yf.write(y.astype(">u2").tobytes())
             if mask and view_zoom != 1:
                 latitude = np.arctan(np.tan(elevation) / vertical_scale)
                 bg_y = np.clip(np.rint((latitude / np.pi + .5) * eye - .5), 0, eye - 1)
                 bx.write(bg_x.tobytes() * len(elevation))
                 by.write(np.tile(bg_y.astype(">u2"), (1, 2)).tobytes())
-    return paths
+    return paths, top, bottom - top
 
 
 def flat_projection(w, h, angle, eye):
@@ -110,6 +132,25 @@ def flat_projection(w, h, angle, eye):
         f"ih_fov={angle}:iv_fov={vertical_fov(w, h, angle):.8f}:"
         f"w={eye}:h={eye}:interp=lanczos:alpha_mask=1"
     )
+
+
+def packed_layer_input(rate, color, index):
+    inputs = ["-thread_queue_size", "4", "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
+              "-pixel_format", "bgr24", "-video_size", "1280x1280", "-framerate", str(rate), "-i", "pipe:0"]
+    color = color if color in ("bt709", "bt470bg", "smpte170m", "bt2020nc") else "bt709"
+    matrix = {"bt470bg": "bt601", "smpte170m": "bt601", "bt2020nc": "bt2020"}.get(color, "bt709")
+    # B and G of the lower half contain the two halves of the unchanged luma detail plane.
+    graph = (
+        f"[{index}:v]settb=1/({rate}),setpts=N,split=2[stereo_bgr][detail_bgr];"
+        "[stereo_bgr]crop=1280:640:0:0,"
+        f"scale=iw:ih:out_color_matrix={matrix},format=yuv420p,setparams=range=limited:colorspace={color}[pipe_base];"
+        "[detail_bgr]crop=1280:640:0:640,split=2[packed_upper][packed_lower];"
+        "[packed_upper]extractplanes=b[upper];[packed_lower]extractplanes=g[lower];"
+        "[upper][lower]vstack=inputs=2,split=2[detail_y][neutral];"
+        "[neutral]scale=640:640,lut=y=128,split=2[detail_u][detail_v];"
+        "[detail_y][detail_u][detail_v]mergeplanes=0x001020:yuv420p,setparams=range=limited[pipe_detail];"
+    )
+    return inputs, graph
 
 
 def projection_args(
@@ -129,7 +170,11 @@ def projection_args(
     detail_path=None,
     colorspace=None,
     view_zoom=1.0,
+    packed_layers=False,
+    crop_foreground=False,
 ):
+    if packed_layers and not (stereo_stage and stage_path and detail_path):
+        raise ValueError("流式双眼合成需要立体扩画和细节层")
     alpha = "yuva420p10le" if ten_bit else "yuva420p"
     overlay = "yuv420p10" if ten_bit else "yuv420"
     background = "yuv420p10le" if ten_bit else "yuv420p"
@@ -141,29 +186,36 @@ def projection_args(
     inputs = []
     bg_filter = ""
     if stage_path:
-        inputs.extend(["-i", str(stage_path)])
+        if not packed_layers:
+            inputs.extend(["-i", str(stage_path)])
         bg_filter = f"[{map_input}:v]settb=1/({rate}),setpts=N,format={background},split[bl][br];[bl][br]hstack[bg];"
         if stereo_stage:
             bg_filter = f"[{map_input}:v]settb=1/({rate}),setpts=N,scale={2*eye}:{eye}:flags=lanczos,format={background}[bg];"
         if detail_path:
-            inputs.extend(["-i", str(detail_path)])
+            if packed_layers:
+                layer_inputs, prefix = packed_layer_input(rate, colorspace, map_input)
+                inputs.extend(layer_inputs)
+                base, detail = "[pipe_base]", "[pipe_detail]"
+            else:
+                inputs.extend(["-i", str(detail_path)])
+                prefix, base, detail = "", f"[{map_input}:v]settb=1/({rate}),setpts=N,", f"[{map_input+1}:v]settb=1/({rate}),setpts=N,"
+                map_input += 1
             # Add the original 8-bit luma residual before converting the backdrop to the output pixel format.
             bg_filter = (
-                f"[{map_input}:v]settb=1/({rate}),setpts=N,scale={2*eye}:{eye}:flags=lanczos,format=yuv420p[base];"
-                f"[{map_input+1}:v]settb=1/({rate}),setpts=N,scale={eye}:{eye}:flags=bilinear,format=yuv420p,split[dl][dr];"
+                f"{prefix}{base}scale={2*eye}:{eye}:flags=lanczos,format=yuv420p[base];"
+                f"{detail}scale={eye}:{eye}:flags=bilinear,format=yuv420p,split[dl][dr];"
                 "[dl][dr]hstack[detail];[base][detail]lut2=c0='clip(x+y-128,0,255)':c1=x:c2=x,"
                 f"format={background}[bg];"
             )
-            map_input += 1
         graph = graph.replace(
             f"color=black:s={eye * 2}x{eye}:r={rate},format={background}[bg];",
             bg_filter,
         )
         map_input += 1
     if curvature or view_zoom != 1:
-        paths = curvature_maps(
+        paths, foreground_top, foreground_height = _curvature_maps(
             work, w, h, angle, eye, curvature, keep_center, bool(stage_path), stereo_stage,
-            view_zoom=view_zoom,
+            view_zoom, crop_foreground=crop_foreground and bool(stage_path and stereo_stage) and not ten_bit,
         )
         for path in paths:
             inputs.extend(["-framerate", str(rate), "-i", str(path)])
@@ -181,6 +233,13 @@ def projection_args(
                 )
             mask_input = f"[{map_input + 2}:v]"
             merge_alpha = f"[center]{mask_input}alphamerge[fg];"
+            overlay_offset = ""
+            if foreground_height != eye:
+                merge_alpha = (
+                    f"{mask_input}crop=iw:{foreground_height}:0:{foreground_top}:exact=1[mask];"
+                    "[center][mask]alphamerge[fg];"
+                )
+                overlay_offset = f"y={foreground_top}:"
             if ten_bit:
                 # alphamerge accepts 8-bit color only. Join the original Main10 planes directly.
                 merge_alpha = (
@@ -190,7 +249,7 @@ def projection_args(
             graph = bg_filter + graph.replace(
                 f"format={background},setsar=1[out]",
                 f"format={background},setsar=1[center];{merge_alpha}"
-                f"[bg][fg]overlay=shortest=1:format={overlay},setsar=1[out]",
+                f"[bg][fg]overlay={overlay_offset}shortest=1:format={overlay},setsar=1[out]",
             )
     if stage_path and colorspace in (
         "bt709",

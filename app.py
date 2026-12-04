@@ -12,6 +12,9 @@ from pathlib import Path
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 import gradio as gr
 from PIL import Image
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 import engine as e
 from vr360_options import LTX25_MODELS, LTX25_W4A8
@@ -19,6 +22,9 @@ from vr360_options import H3_CHECKPOINTS, H3_FIELDS, H3_INFO, H3_PROMPT, H3_NEGA
 from vr360_options import CUSTOM_PREFIX, available_model_choices, custom_model, unsupported_custom_settings
 from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS, rife_available
 from vr360_options import DEFAULT_VIEW_ZOOM, LTX_DEFAULTS, UNION_LABELS, VIEW_ZOOM_RANGE, syfe_union_path
+from vr360_options import DEPTH_OPTIMIZATIONS, DELIVERY_OPTIMIZATIONS, EXTERIOR_OPTIMIZATIONS, OPTIMIZATIONS
+from vr360_options import LEGACY_OPTIMIZATION_CHOICES
+from vr360_options import optimization_default
 
 STATUS = {
     "queued": "排队中",
@@ -371,7 +377,21 @@ def submit(
     opening_window_frames=CONTROLS["opening_window_frames"][1],
     generation_order=CONTROLS["generation_order"][1],
     external_depth_path="",
+    dp2_stream_rgb=None,
+    dp2_prefetch_rgb=None,
+    dp2_png_workers=None,
+    dp2_png_sub_filter=None,
+    iw3_gpu_rgb=None,
+    stream_vr180_projection=None,
+    guarded_projection=None,
+    window_resume=None,
+    seam_preserve_contrast=None,
+    crop_texture_filter=None,
+    detail_channels_last=None,
+    crop_foreground_projection=None,
 ):
+    values = locals()
+    optimizations = {name: values[name] for name in OPTIMIZATIONS}
     rife_enabled = (
         outpaint_model in LTX25_MODELS
         and rife_available()
@@ -485,19 +505,27 @@ def submit(
             outpaint_model=outpaint_model, h3_size=h3_size, h3_union=h3_union,
             h3_strength=h3_strength, h3_steps=h3_steps, h3_cfg=h3_cfg, h3_sampler=h3_sampler,
             h3_prompt=h3_prompt, h3_negative=h3_negative, h3_window=h3_window, h3_overlap=h3_overlap,
+            optimizations=optimizations,
         )
     except (TypeError, ValueError, OSError) as exc:
         raise gr.Error(str(exc)) from exc
+    with e.db() as conn:
+        pause_hint = "\n队列已暂停，点击「继续处理」开始转制。" if e.queue_paused(conn) else ""
     if folder:
         keys, queued, skipped = jobs
         summary = f"目录中共 {len(paths)} 个视频，本次入队 {queued} 个，已有成片跳过 {skipped} 个，已有任务 {len(keys) - queued} 个。"
         gr.Info(summary)
-        return f"{summary}\n成片保存目录　{e.display_path(dest, e.OUTPUT)}", keys[0] if keys else None
-    keys, _ = jobs
+        return f"{summary}{pause_hint if queued else ''}\n成片保存目录　{e.display_path(dest, e.OUTPUT)}", keys[0] if keys else None
+    keys, queued = jobs
     key = keys[0]
-    spec = json.loads(get_job(key)["spec"])
+    job = get_job(key)
+    spec = json.loads(job["spec"])
     dest = e.display_path(e.job_output_folder(spec), e.OUTPUT)
-    return f"任务 {key}\n输出目录　{dest}", key
+    if queued:
+        status = "停止完成后重新入队" if job["restart_requested"] else "已提交"
+    else:
+        status = f"已有任务（{STATUS[job['status']]}）"
+    return f"{status}　{key}{pause_hint if queued else ''}\n输出目录　{dest}", key
 
 
 def speed_preset_values(name):
@@ -652,11 +680,14 @@ def stereo_output_progress(key, stage_started, anime_detail):
 def queue_controls():
     with e.db() as conn:
         paused = e.queue_paused(conn)
+        has_work = conn.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone()
     online = e.worker_online()
     if not online:
         status = "**转制 Worker 未运行**。请先启动 Worker。"
     elif paused:
         status = "**队列已暂停**。当前任务可完成，排队任务会保留。"
+    elif not has_work:
+        status = "**队列自动处理已开启**。等待素材加入队列。"
     else:
         status = "**队列自动处理已开启**。"
     controls = (status, gr.update(interactive=not paused),
@@ -702,7 +733,9 @@ def live_progress():
     if state == "queued":
         completed, tail = 0, ""
     stage = row["stage"] or STATUS[state]
-    title = "正在取消" if state == "running" and row["cancel"] else STATUS[state]
+    title = STATUS[state]
+    if state == "running" and row["cancel"]:
+        title = "正在停止，完成后重新入队" if row["restart_requested"] else "正在取消"
     lines = [
         f"<p><strong>{title}</strong>　{escape(spec['rel'])}　·　排队 {waiting} 个</p>",
         f"<p>任务 <code>{key}</code>　·　{escape(stage)}</p>",
@@ -867,10 +900,15 @@ def restore_form(defaults):
         except (OSError, ValueError):
             single = ""
     options = {name: saved.get(name, default) for name, default in defaults.items()}
+    for name in set(LEGACY_OPTIMIZATION_CHOICES) & options.keys():
+        if isinstance(options[name], str):
+            options[name] = {"enabled": True, "disabled": False}.get(options[name], defaults[name])
     if "outpaint_model" in options and options["outpaint_model"] not in {
         value for _, value in available_model_choices()
     }:
         options["outpaint_model"] = defaults["outpaint_model"]
+    if options.get("model") == e.iw3_depth_pro.MODEL and not e.iw3_depth_pro.available(e.MODELS):
+        options["model"] = defaults["model"]
     if options.get("union_variant") == "syfe" and syfe_union_path() is None:
         options["union_variant"] = defaults["union_variant"]
     controls = dict(options)
@@ -932,6 +970,21 @@ def parameter_help(value, description):
     elif value is None or value == "":
         value = "留空"
     return f"默认值为 {value}。{description}"
+
+
+def optimization_fields(settings, controls):
+    for name, setting in settings.items():
+        default = optimization_default(name)
+        if name == "dp2_png_workers":
+            controls[name] = gr.Dropdown(
+                [("自动", 0), 1, 2, 3, 4], value=default, label=setting.label,
+                info=parameter_help(default or "自动", setting.help),
+            )
+        else:
+            controls[name] = gr.Checkbox(
+                value=default, label=setting.label,
+                info=parameter_help(default, setting.help),
+            )
 
 
 def generation_profile(level, selection):
@@ -1016,6 +1069,83 @@ def profile_description(level, selection, has_syfe):
     """
 
 
+STOP_QUEUE_JS = """
+async () => {
+    const endpoint = new URL("./gradio_api/run/stop_queue", document.baseURI);
+    try {
+        const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({data: []})
+        });
+        const result = await response.json();
+        return [response.ok ? result.data[0] : (result.error || "停止任务失败，请查看后台日志。")];
+    } catch {
+        return ["无法发送停止请求，请检查 WebUI 连接后重试。"];
+    }
+}
+"""
+
+
+def stop_queue_api() -> str:
+    return e.stop_queue()
+
+
+class StopQueueRouting:
+    """Bind the stop operation to its named API, even across WebUI upgrades."""
+
+    def __init__(self, app, stop_index):
+        self.app = app
+        self.stop_index = stop_index
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"].rstrip("/")
+        direct = re.search(r"/(?:run|api)/([^/]+)$", path)
+        if direct is None and not path.endswith("/queue/join"):
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+        body = await request.body()
+        try:
+            data = json.loads(body)
+        except (UnicodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            if direct and direct[1] == "stop_queue":
+                # Gradio otherwise prioritizes the stale numeric fn_index over the path.
+                if "fn_index" in data:
+                    data.pop("fn_index")
+                    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    scope = {**scope, "headers": [
+                        (key, value) for key, value in scope["headers"] if key != b"content-length"
+                    ] + [(b"content-length", str(len(body)).encode("ascii"))]}
+            elif data.get("fn_index") in (self.stop_index, str(self.stop_index)):
+                response = JSONResponse(
+                    {"error": "页面版本已变，请刷新后再操作队列。"}, status_code=409,
+                )
+                await response(scope, receive, send)
+                return
+
+        async def replay():
+            nonlocal body
+            if body is None:
+                return await receive()
+            message = {"type": "http.request", "body": body}
+            body = None
+            return message
+
+        await self.app(scope, replay, send)
+
+
+def launch_app_kwargs(blocks):
+    stop_index = next(index for index, fn in blocks.fns.items() if fn.api_name == "stop_queue")
+    return {"middleware": [Middleware(StopQueueRouting, stop_index=stop_index)]}
+
+
 def build():
     has_syfe = syfe_union_path() is not None
     union_choices = [(label, value) for value, label in UNION_LABELS.items() if value == "official" or has_syfe]
@@ -1052,7 +1182,7 @@ def build():
             keep_folders = gr.Checkbox(
                 label="保留相对于输入根目录的文件夹结构",
                 value=True,
-                info="例如选择「舞蹈素材」，成片写入输出根目录下的同名目录。",
+                info="例如选择 [000MMD]，成片写入输出根目录下的 [000MMD]。",
             )
             files = gr.Dataframe(
                 headers=["视频路径（相对于当前目录）"],
@@ -1104,20 +1234,29 @@ def build():
                 width = gr.Radio(
                     [("自动", 0), *e.WIDTHS[1:]], value=0, label="分辨率（单眼上限）"
                 )
-                model = gr.Dropdown(
-                    [(name, name) for name in sorted(e.MODELS_ALLOWED - {e.iw3_external_depth.MODEL})]
-                    + [("导入外部深度（iw3 YAML）", e.iw3_external_depth.MODEL)],
-                    value="VDA_Metric_L", label="视频深度模型",
-                )
+                native = e.MODELS_ALLOWED - {e.iw3_external_depth.MODEL, e.iw3_depth_pro.MODEL}
+                model_choices = [(name, name) for name in sorted(native)]
+                depth_default = "VDA_Metric_L"
+                if e.iw3_depth_pro.available(e.MODELS):
+                    model_choices.insert(0, ("Depth Pro 2 Base（研究）", e.iw3_depth_pro.MODEL))
+                model_choices.append(("导入外部深度（iw3 YAML）", e.iw3_external_depth.MODEL))
+                model = gr.Dropdown(model_choices, value=depth_default, label="视频深度模型")
             external_depth = gr.Textbox(
                 label="外部深度 YAML（可选）", visible=False,
                 info="单个视频可指定素材目录中的 YAML。留空时，按每部原片的同名 .iw3.yml 自动匹配。"
                      "支持帧率和帧数一致的 8 位 SDR 原片与 16 位灰度深度图。",
             )
-            def show_external_depth(selection):
-                return gr.update(visible=selection == e.iw3_external_depth.MODEL)
+            optimization_controls = {}
+            with gr.Accordion("Depth Pro 2 · 估深与双眼合成提速", open=False,
+                              visible=depth_default == e.iw3_depth_pro.MODEL) as depth_performance:
+                optimization_fields(DEPTH_OPTIMIZATIONS, optimization_controls)
 
-            model.change(show_external_depth, model, external_depth, api_name=False)
+            def depth_visibility(selection):
+                return (gr.update(visible=selection == e.iw3_external_depth.MODEL),
+                        gr.update(visible=selection == e.iw3_depth_pro.MODEL))
+
+            depth_outputs = [external_depth, depth_performance]
+            model.change(depth_visibility, model, depth_outputs, api_name=False)
             sizes = gr.Textbox(label="预计输出尺寸", interactive=False)
             auto_stage = gr.Checkbox(
                 label="启用外围扩画",
@@ -1128,7 +1267,7 @@ def build():
             )
             backend = gr.Dropdown(
                 available_model_choices(), value="h3_hq", label="外围生成模型", interactive=True, filterable=False,
-                info="默认值为 H3 FL2VA · NVFP4 HQ。自定义模型从模型目录读取，选中后显示该工作流支持的设置。",
+                info="默认值为 H3 FL2VA · NVFP4 HQ。LTX-2.3 和 LTX-2.5 共用采样、参考掩码和 Union 深度设置。启用外围扩画后生效。",
             )
             with gr.Column(elem_id="generation-profile") as preset_group:
                 initial_model, initial_profile = generation_profile("质量", "h3_hq")
@@ -1197,6 +1336,10 @@ def build():
                         shared.append("person_threshold")
                     if shared:
                         add_group("镜头与帧率" if title == "扩画与采样" else title, shared)
+                with gr.Accordion("接缝与外围合成优化", open=False):
+                    optimization_fields(EXTERIOR_OPTIMIZATIONS, optimization_controls)
+                with gr.Accordion("投影与续跑", open=False):
+                    optimization_fields(DELIVERY_OPTIMIZATIONS, optimization_controls)
 
             preset_keys = [*LTX_DEFAULTS, "detail_fps", "detector_cuda", *H3_FIELDS]
             preset_fields = {
@@ -1350,7 +1493,7 @@ def build():
             (anime_detail, "在生成的外围叠加动漫细节层，可调整细节强度和采样频率。"),
             (generation_fps, "每秒送入扩画模型的帧数。降低可节省推理时间，也可能改变布景和动作连续性。"),
             (seed, "生成随机噪声的起始编号。相同参数可用于对照，按镜头递增的开关在扩画与采样中。"),
-            (model, "为原片计算深度和左右眼视差。模型的尺寸与深度表示会影响立体效果和处理时间。"),
+            (model, "为原片计算深度和左右眼视差。模型的尺寸与深度表示会影响立体效果和处理时间。Depth Pro 2 Base 用于研究，遇到高位深源片切回 Metric-L。"),
             (key, "点击队列中的任务或填写任务 ID，可查看详情、预览、取消或重试该任务。"),
         ):
             field.info = parameter_help(field.value, description)
@@ -1372,13 +1515,14 @@ def build():
             "generation_fps": generation_fps, "seed": seed,
             "observed_edges": observed_edges, "anime_detail": anime_detail,
             **style_controls, "outpaint_model": backend, **h3_controls,
+            **optimization_controls,
         }
         generation_controls = {name: control for name, control in options.items() if name != "keep_folders"}
         generation_defaults = {name: control.value for name, control in generation_controls.items()}
         reset = reset_baseline.click(partial(reset_generation_settings, generation_defaults),
                                     inputs=backend, outputs=list(generation_controls.values()), api_name=False)
         reflect(reset)
-        reset.success(show_external_depth, model, external_depth, api_name=False)
+        reset.success(depth_visibility, model, depth_outputs, api_name=False)
         previous = gr.State()
         loaded = app.load(
             partial(
@@ -1399,7 +1543,7 @@ def build():
         loaded.success(lambda m, on: [gr.update(visible=m != e.CINEMA and on) for _ in visibility_controls],
                        [mode, auto_stage], visibility_controls, api_name=False)
         loaded.success(model_visibility, backend, group_outputs, api_name=False)
-        loaded.success(show_external_depth, model, external_depth, api_name=False)
+        loaded.success(depth_visibility, model, depth_outputs, api_name=False)
         reflect(loaded)
         loaded.success(dimensions, [src, width, mode], sizes, api_name=False)
         path_inputs = [input_root, current, src, output, keep_folders]
@@ -1468,6 +1612,7 @@ def build():
                 style_controls["union_variant"],
                 style_controls["opening_window_frames"], style_controls["generation_order"],
                 external_depth,
+                *(optimization_controls[name] for name in OPTIMIZATIONS),
             ],
             [message, key],
             api_name="submit",
@@ -1476,9 +1621,8 @@ def build():
             lambda: gr.Tabs(selected="monitor"), outputs=tabs, api_name=False
         )
         app.load(initial_tab, outputs=tabs, queue=False, api_name=False)
-        release.click(
-            e.stop_queue, outputs=release_message, queue=False, api_name="stop_queue"
-        ).then(live_progress, outputs=[live, live_log], queue=False, api_name=False)
+        gr.api(stop_queue_api, api_name="stop_queue", queue=False)
+        release.click(fn=None, js=STOP_QUEUE_JS, outputs=[release_message], queue=False)
         queue_panel_outputs = [component for panel in queue_panels for component in panel]
         app.load(queue_controls, outputs=queue_panel_outputs, queue=False, api_name=False)
         for _, pause_queue, resume_queue in queue_panels:
@@ -1515,7 +1659,9 @@ def build():
 
 if __name__ == "__main__":
     e.initialize()
-    build().launch(
+    blocks = build()
+    blocks.launch(
+        app_kwargs=launch_app_kwargs(blocks),
         server_name=os.getenv("MMD_HOST", "127.0.0.1"),
         server_port=int(os.getenv("MMD_PORT", "7860")),
         css=GENERATION_PROFILE_CSS,

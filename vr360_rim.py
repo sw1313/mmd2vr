@@ -6,6 +6,13 @@ from scipy.ndimage import gaussian_filter, gaussian_filter1d, distance_transform
 from scipy.spatial import cKDTree
 
 
+def _clip_luma_delta(delta, pixels):
+    blue, green, red = pixels.T
+    minimum = np.minimum(np.minimum(blue, green), red).astype(np.int16)
+    maximum = np.maximum(np.maximum(blue, green), red).astype(np.int16)
+    return np.clip(delta, -minimum, 255 - maximum)
+
+
 class Rim:
     def __init__(self, outer):
         self.outer = outer
@@ -87,8 +94,9 @@ class Rim:
 
 
 class SmoothRim(Rim):
-    def __init__(self, outer):
+    def __init__(self, outer, *, preserve_contrast=False):
         super().__init__(outer)
+        self.preserve_contrast = preserve_contrast
         mask = (self.outer & (self.sd < 97)).astype("f")
 
         def blur(m):
@@ -122,13 +130,14 @@ class SmoothRim(Rim):
         entry = entry * entry * (3 - 2 * entry)
         g = smoothed * self.tail * entry
         pix = bg[self.y, self.x]
-        Y = pix @ np.array([0.114, 0.587, 0.299], dtype="f")
+        # Estimate the offset from the local average so a smooth gain field
+        # does not also scale the texture contrast at an edge.
+        basis = cv.GaussianBlur(bg, (0, 0), 2)[self.y, self.x] if self.preserve_contrast else pix
+        Y = basis @ np.array([0.114, 0.587, 0.299], dtype="f")
         delta = np.rint(np.clip(g * (Y + 12), -42, 48)).astype("int16")
-        delta = np.clip(
-            delta,
-            -pix.min(axis=1).astype("int16"),
-            255 - pix.max(axis=1).astype("int16"),
-        )
+        delta = _clip_luma_delta(delta, basis)
+        if self.preserve_contrast:
+            delta = _clip_luma_delta(delta, pix)
         result = bg.copy()
         result[self.y, self.x] = (pix.astype("int16") + delta[:, None]).astype("uint8")
         return result

@@ -1,17 +1,43 @@
 import unittest
 import json
+from contextlib import nullcontext
+from io import BytesIO
 import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import cv2 as cv
+from requests.exceptions import ConnectionError as HttpConnectionError, ReadTimeout
 
 import stage_vr360 as stage
 from vr360_contour import ScaleSamples
+from vr360_live_projection import parallel_window_limit
 from vr360_options import style_options
+from vr360_prompt import execute_prompt
+import vr360_stereo
+from vr360_stereo import MonoFrames
 from vr360_union import SYFE_UNION, UNION_MODEL
+
+
+class ParallelProjectionTests(unittest.TestCase):
+    def test_parallel_uses_window_load_and_canvas(self):
+        def limit(edges, *, front=True, fisheye=None, resident=False):
+            geometry = SimpleNamespace(fisheye=fisheye)
+            options = {"generation_fps": 24, "front_only": front}
+            if fisheye:
+                options["outpaint_model"] = "h3"
+            return parallel_window_limit(geometry, edges, 24, options, stage.windows, resident=resident)
+
+        self.assertEqual(limit([0, 18, 36]), 25)
+        self.assertIsNone(limit([0, 18, 45]))
+        self.assertIsNone(limit([0, 18, 36], front=False))
+        self.assertEqual(limit([0, 110, 220], resident=True), 105)
+        self.assertEqual(limit([0, 18, 36], front=False, fisheye=SimpleNamespace(size=512)), 18)
+        self.assertIsNone(limit([0, 20, 36], front=False, fisheye=SimpleNamespace(size=512)))
+        self.assertIsNone(limit([0, 18, 36], front=False, fisheye=SimpleNamespace(size=640)))
 
 
 class SourceGuideTests(unittest.TestCase):
@@ -50,6 +76,9 @@ class SourceGuideTests(unittest.TestCase):
         coverage = cv.resize((~geom.invalid).astype("f"), (40, 20), interpolation=cv.INTER_AREA)
         np.testing.assert_array_equal(actual, np.broadcast_to(.1 + .9 * coverage, (9, 20, 40)))
         np.testing.assert_array_equal(front, actual[:, :, 8:32])
+        with patch.object(stage, "LTX_FRONT_WIDTH", 704):
+            narrow = stage.source_weights(geom, dict(opts, front_only=True))
+        np.testing.assert_array_equal(narrow, actual[0, :, 9:31])
 
     def test_source_mask_targets_only_the_original_guide_with_or_without_union(self):
         for union in (False, True):
@@ -89,6 +118,70 @@ class WindowSchedulingTests(unittest.TestCase):
         with patch.object(stage, "generate_window", side_effect=generate), ThreadPoolExecutor(1) as pool:
             actual = list(stage.prefetch_windows(pool, None, None, None, None, {}, edges, 60, options))
         self.assertEqual(actual, expected)
+
+
+class PromptMonitoringTests(unittest.TestCase):
+    def test_live_prompt_survives_history_timeouts_without_resubmitting(self):
+        process, http = Mock(), Mock()
+        process.poll.return_value = None
+        http.post.return_value.json.return_value = {"prompt_id": "job"}
+        item = {"status": {"status_str": "success", "messages": []}}
+        reply = Mock()
+        reply.json.return_value = {"job": item}
+        http.get.side_effect = [ReadTimeout(), HttpConnectionError(), reply]
+        with patch("vr360_prompt.time.sleep"), patch("builtins.print") as log:
+            result = execute_prompt(("http://127.0.0.1:12345", process), {}, http)
+        self.assertEqual(result, (item, None))
+        http.post.assert_called_once()
+        self.assertEqual(http.get.call_count, 3)
+        self.assertEqual(log.call_count, 1)
+
+    def test_prompt_wait_stops_when_process_exits(self):
+        process, http = Mock(), Mock()
+        process.poll.side_effect = [None, 1, 1]
+        http.post.return_value.json.return_value = {"prompt_id": "job"}
+        http.get.side_effect = ReadTimeout()
+        with patch("vr360_prompt.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "服务退出或超时"):
+                execute_prompt(("http://127.0.0.1:12345", process), {}, http)
+        http.post.assert_called_once()
+        http.get.assert_called_once()
+
+
+class MonoFramesTests(unittest.TestCase):
+    def test_detail_can_read_ahead_without_advancing_the_stereo_cursor(self):
+        cap = Mock()
+        cap.read.side_effect = [(True, i) for i in range(13)]
+        frames = MonoFrames(cap, 7)
+        for i in (0, 1, 6, 2, 3, 4, 5, 6, 7, 12, 8, 9, 10, 11, 12):
+            self.assertEqual(frames.at(i), i)
+        self.assertEqual(cap.read.call_count, 13)
+        self.assertEqual(len(frames.frames), 7)
+        with self.assertRaisesRegex(ValueError, "读取范围"):
+            frames.at(5)
+
+
+class StereoObservationCacheTests(unittest.TestCase):
+    def test_prefilling_preserves_eye_order_color_and_mask(self):
+        shape = vr360_stereo._OBSERVATION_SHAPE
+        color = np.zeros((*shape, 3), dtype=np.uint8)
+        mask = np.zeros(shape, dtype=np.uint8)
+        color[3, 4] = (20, 30, 200)
+        mask[3, 4] = 197
+        empty = (np.zeros_like(color), np.zeros_like(mask))
+        sample = (color, mask)
+        cache = BytesIO()
+        with (patch.object(stage, "capture", return_value=nullcontext(None)),
+              patch.object(vr360_stereo, "observations", return_value=iter(((None, [empty, sample]),)))):
+            stats = vr360_stereo.precompute_observations(None, cache, [0, 1], 60, {})
+        self.assertEqual(stats["nonempty_eyes"], 1)
+        restored, = vr360_stereo.read_observations(cache, 1)
+        for actual, expected in zip(restored, (empty, sample), strict=True):
+            for channel, reference in zip(actual, expected, strict=True):
+                np.testing.assert_array_equal(channel, reference)
+        corrupt = BytesIO(cache.getvalue()[:-1])
+        with self.assertRaisesRegex(ValueError, "缓存解码失败"):
+            list(vr360_stereo.read_observations(corrupt, 1))
 
 
 class ContourSamplingTests(unittest.TestCase):

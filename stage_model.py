@@ -80,9 +80,16 @@ def graph(filename, seed):
     }
 
 
+def python_for_model(h3=False):
+    if h3 and os.name == "nt":
+        return os.getenv("MMD_H3_PYTHON", str(ROOT / ".runtime/pano-compare/t8env/Scripts/python.exe"))
+    return PYTHON
+
+
 @contextlib.contextmanager
-def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False,
-           gguf_nodes=None, gguf_reserve_vram=3.0, disable_pinned_memory=False, w4a8_resident=False):
+def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False, gguf_nodes=None,
+           disable_pinned_memory=False, w4a8_resident=False, overlap_projection=False,
+           gguf_reserve_vram=3.0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -96,13 +103,10 @@ def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False
         shutil.copytree(gguf_nodes, work / "custom_nodes" / "mmd_gguf",
                         ignore=shutil.ignore_patterns(".git", "__pycache__"))
         whitelist.append("mmd_gguf")
-    python = PYTHON
-    if h3 and os.name == "nt":
-        python = os.getenv("MMD_H3_PYTHON", str(ROOT / ".runtime/pano-compare/t8env/Scripts/python.exe"))
     user = work / "user"
     user.mkdir(exist_ok=True)
     args = [
-        python,
+        python_for_model(h3),
         str(COMFY / "main.py"),
         "--listen",
         "127.0.0.1",
@@ -129,6 +133,9 @@ def server(work, *, model_dirs=None, vr360=False, offload_streams=None, h3=False
         args.extend(["--disable-dynamic-vram", "--reserve-vram", "4.5"])
     if gguf_nodes is not None:
         args.extend(["--disable-dynamic-vram", "--reserve-vram", str(gguf_reserve_vram)])
+    if overlap_projection and not (h3 or gguf_nodes is not None or w4a8_resident):
+        args.extend(["--reserve-vram", "2.0"])
+        print("ComfyUI 并行投影显存预留 2 GiB", flush=True)
     if disable_pinned_memory:
         args.append("--disable-pinned-memory")
     if w4a8_resident:

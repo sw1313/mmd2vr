@@ -14,6 +14,7 @@ from scipy.ndimage import distance_transform_edt
 import engine
 from vr360_guides import BackgroundExtension
 from vr360_options import H3_CHECKPOINTS
+from vr360_resume import restore_window, store_window
 
 
 def model_dirs():
@@ -146,9 +147,18 @@ def generate(instance, tmp, cap, geom, warp, shot, start, ids, opts):
                    union_weight=opts["h3_strength"], compression=opts["png_compression"])
         (work/"params.json").write_text(json.dumps(cfg))
         del pix, rgb
+        cache = opts.get("_window_cache")
+        prompt = graph(opts, uid)
+        signature, saved = restore_window(
+            cache, prompt, uid, n, tmp,
+            input_files=tuple(work / name for name in ("params.json", "projected.npy", "holes.npy", "coverage.npy")),
+        )
+        if saved is not None:
+            return saved, source
         url, proc = instance
         submitted = time.perf_counter()
-        reply = requests.post(url+"/prompt", json={"prompt": graph(opts, work.name)}, timeout=30)
+        prompt["13"]["inputs"]["window"] = work.name
+        reply = requests.post(url+"/prompt", json={"prompt": prompt}, timeout=30)
         if not reply.ok:
             raise RuntimeError(reply.text[:3000])
         job = reply.json()["prompt_id"]
@@ -175,4 +185,5 @@ def generate(instance, tmp, cap, geom, warp, shot, start, ids, opts):
             if not cv.imwrite(str(out), erp, [cv.IMWRITE_PNG_COMPRESSION, opts["png_compression"]]):
                 raise OSError("无法保存扩画帧")
             files.append(out)
+        store_window(cache, uid, signature, files, (1280, 640))
     return files, source

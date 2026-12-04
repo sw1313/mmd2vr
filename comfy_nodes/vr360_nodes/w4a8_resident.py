@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 import gc
 import json
+import os
+import time
 from unittest.mock import patch
 
 import torch
@@ -88,7 +90,7 @@ def prepare_indexed_video_timesteps(net):
     return prepare
 
 
-def snapshot(label, device):
+def snapshot(label, device, **timing):
     amount = 2**20
     avail,total = torch.cuda.mem_get_info(device)
     info = {
@@ -98,11 +100,14 @@ def snapshot(label, device):
         "torch_reserved_MiB": round(torch.cuda.memory_reserved(device)/amount, 1),
         "comfy_models_MiB": {m.model.model.__class__.__name__: round(m.model.loaded_size()/amount, 1)
                              for m in manager.current_loaded_models if m.model is not None},
+        **timing,
     }
     print("\nMMD_DIT_PHASE "+json.dumps(info), flush=True)
 
 
 class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
+    release_after_sample = True
+
     @classmethod
     def define_schema(cls):
         schema = SamplerCustomAdvanced.define_schema()
@@ -117,6 +122,9 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
         device = patcher.load_device
         million = 2**20
         peak_memory = []
+        drift = None
+        early_calls = None
+        completed = False
 
         def traced(active, steps, output):
             callback = prepare(active, steps, output)
@@ -143,10 +151,26 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
         snapshot("after_release",device)
 
         def load_for_sampling(model, *args, **kwargs):
-            if model.model is patcher.model:
-                kwargs["force_full_load"] = True
-            result = prepare_models(model, *args, **kwargs)
-            snapshot("actual_sampling_model_loaded",device)
+            if model.model is not patcher.model:
+                return prepare_models(model, *args, **kwargs)
+            kwargs["force_full_load"] = True
+            loaded_before = model.loaded_size()
+            began = time.perf_counter()
+            patch_cache_mib = int(os.environ.get("MMD_W4A8_PATCH_CACHE_MIB", "0"))
+            load_barrier_group = int(os.environ.get("MMD_W4A8_LOAD_BARRIER_GROUP", "0"))
+            with ExitStack() as load_scope:
+                if patch_cache_mib > 0:
+                    from .patch_reuse import reuse
+
+                    load_scope.enter_context(reuse(model, patch_cache_mib))
+                if load_barrier_group > 1:
+                    from .load_barrier import batched_barriers
+
+                    load_scope.enter_context(batched_barriers(device, load_barrier_group))
+                result = prepare_models(model, *args, **kwargs)
+            snapshot("actual_sampling_model_loaded", device,
+                     preparation_s=round(time.perf_counter() - began, 3),
+                     weights_already_loaded_MiB=round(loaded_before / million, 1))
             torch.cuda.reset_peak_memory_stats(device)
             return result
 
@@ -154,20 +178,48 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
             with ExitStack() as stack:
                 stack.enter_context(patch.object(samplers,"prepare_sampling",load_for_sampling))
                 stack.enter_context(patch.object(ltx_model,"GuideAttentionMask",CompactGuideAttentionMask))
-                stack.enter_context(patch.object(ltx_model,"_attention_with_guide_mask",compact_attention))
+                split = os.environ.get("MMD_W4A8_GUIDE_SDPA_SPLIT") == "1"
+                guide_attention = split_guide_attention if split else compact_attention
+                stack.enter_context(patch.object(ltx_model,"_attention_with_guide_mask",guide_attention))
                 net = patcher.get_model_object("diffusion_model")
                 stack.enter_context(patch.object(net, "_prepare_timestep", prepare_indexed_video_timesteps(net)))
+                if os.environ.get("MMD_W4A8_PRUNE_ZERO_DEPTH") == "1":
+                    from .guide_prune import prune_depth_guide
+
+                    stack.enter_context(patch.object(net, "_process_input", prune_depth_guide(net)))
+                samples = latent_image["samples"]
+                if os.environ.get("MMD_W4A8_DENOISE_DRIFT") == "1" and samples.is_nested:
+                    from .denoise_drift import monitor
+
+                    probe, drift = monitor(guider, samples.unbind()[0].shape)
+                    stack.enter_context(patch.object(guider, "predict_noise", probe))
+                early_count = int(os.environ.get("MMD_W4A8_REPLAY_EARLY", "0"))
+                if early_count:
+                    from .early_replay import replay_early
+
+                    replay, early_calls = replay_early(guider, sampler, sigmas, early_count)
+                    stack.enter_context(patch.object(guider, "predict_noise", replay))
                 for block in net.transformer_blocks:
                     stack.enter_context(patch.object(block.ff, "forward", chunk_tokens(block.ff.forward)))
                 stack.enter_context(patch.object(latent_preview,"prepare_callback",traced))
-                return SamplerCustomAdvanced.execute(noise,guider,sampler,sigmas,latent_image)
+                result = SamplerCustomAdvanced.execute(noise,guider,sampler,sigmas,latent_image)
+                completed = True
+                return result
         finally:
             print("\nMMD_DIT_VRAM "+json.dumps(peak_memory), flush=True)
-            for unit in list(manager.current_loaded_models):
-                if unit.model is not None and unit.model.model is patcher.model and unit.model_unload():
-                    manager.current_loaded_models.remove(unit)
-            torch.cuda.empty_cache()
-            snapshot("before_vae_decode",device)
+            if drift is not None:
+                print("MMD_DENOISE_DRIFT " + json.dumps(drift), flush=True)
+            if early_calls is not None:
+                print("MMD_EARLY_REPLAY " + json.dumps(early_calls), flush=True)
+            began = time.perf_counter()
+            retained = completed and not cls.release_after_sample
+            if not retained:
+                for unit in list(manager.current_loaded_models):
+                    if unit.model is not None and unit.model.model is patcher.model and unit.model_unload():
+                        manager.current_loaded_models.remove(unit)
+                torch.cuda.empty_cache()
+            snapshot("between_grouped_windows" if retained else "before_vae_decode", device,
+                     release_s=round(time.perf_counter() - began, 3))
 
 
 class CompactGuideAttentionMask:
@@ -192,6 +244,14 @@ class CompactGuideAttentionMask:
 
 
 def compact_attention(q, k, v, heads, guide_mask, attn_precision, transformer_options, preferred_attention=None):
+    return guide_attention(q, k, v, heads, guide_mask, attn_precision, transformer_options, preferred_attention, False)
+
+
+def split_guide_attention(q, k, v, heads, guide_mask, attn_precision, transformer_options, preferred_attention=None):
+    return guide_attention(q, k, v, heads, guide_mask, attn_precision, transformer_options, preferred_attention, True)
+
+
+def guide_attention(q, k, v, heads, guide_mask, attn_precision, transformer_options, preferred_attention, split):
     first = guide_mask.guide_start
     end = first + guide_mask.tracked_count
     result = torch.empty_like(q)
@@ -202,15 +262,51 @@ def compact_attention(q, k, v, heads, guide_mask, attn_precision, transformer_op
             carry(q[:, :first, :]),carry(k),carry(v),heads,mask=guide_mask.noisy_mask,
             preferred_attention=preferred_attention,low_precision_attention=False,**shared,
         )
-    for offset in range(0,guide_mask.tracked_count,1024):
-        stop=min(offset+1024,guide_mask.tracked_count)
-        dest=slice(first+offset,first+stop)
-        result[:,dest,:]=optimized_attention(
-            carry(q[:,dest,:]),carry(k),carry(v),heads,mask=guide_mask.tracked_rows(offset,stop),
-            low_precision_attention=False,**shared,
-        )
+    if not split or not split_tracked_rows(result, q, k, v, heads, guide_mask, attn_precision, transformer_options):
+        for offset in range(0,guide_mask.tracked_count,1024):
+            stop=min(offset+1024,guide_mask.tracked_count)
+            dest=slice(first+offset,first+stop)
+            result[:,dest,:]=optimized_attention(
+                carry(q[:,dest,:]),carry(k),carry(v),heads,mask=guide_mask.tracked_rows(offset,stop),
+                low_precision_attention=False,**shared,
+            )
     if end<q.shape[1]:
         result[:,end:,:]=optimized_attention(
             carry(q[:,end:,:]),carry(k),carry(v),heads,preferred_attention=preferred_attention,**shared,
         )
     return result
+
+
+def split_tracked_rows(result, q, k, v, heads, mask, attn_precision, transformer_options):
+    """Apply the same row bias to a partition's softmax normalizer."""
+    sdpa = getattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention", None)
+    first = mask.guide_start
+    if (sdpa is None or not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16)
+            or attn_precision not in (None, q.dtype) or not first or not mask.tracked_count
+            or transformer_options.get("optimized_attention_override")):
+        return False
+    q, k, v = (tensor.unflatten(2, (heads, -1)).transpose(1, 2) for tensor in (q, k, v))
+    left = k[:, :, :first], v[:, :, :first]
+    right = k[:, :, first:], v[:, :, first:]
+    block = q[:, :, first:first + min(mask.tracked_count, 1536)]
+    cuda = torch.backends.cuda
+    if not all(cuda.can_use_cudnn_attention(cuda.SDPAParams(block, a, b, None, 0., False, False))
+               for a, b in (left, right)):
+        return False
+    for start in range(0, mask.tracked_count, 1536):
+        stop = min(start + 1536, mask.tracked_count)
+        dest = slice(first + start, first + stop)
+        query = q[:, :, dest]
+        a, lse_a, *_ = sdpa(query, *left, None, True)
+        b, lse_b, *_ = sdpa(query, *right, None, True)
+        bias = mask.logs[start:stop].float().view(1, 1, -1)
+        rows = stop - start
+        lse_a = lse_a.reshape(q.shape[0], heads, -1)[..., :rows]
+        lse_b = lse_b.reshape(q.shape[0], heads, -1)[..., :rows]
+        blend = torch.sigmoid(lse_a + bias - lse_b).unsqueeze(-1)
+        merged = b.float().lerp_(a.float(), blend)
+        result[:, dest].copy_(merged.transpose(1, 2).flatten(2))
+    if not getattr(mask, "split_reported", False):
+        print(f"MMD_GUIDE_SDPA_SPLIT query={mask.tracked_count} keys={mask.total_tokens}", flush=True)
+        mask.split_reported = True
+    return True

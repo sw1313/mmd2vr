@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+from dataclasses import dataclass
 
 DEFAULT_PROMPT = "360 degree equirectangular panorama, high quality, detailed video"
 DEFAULT_VIEW_ZOOM = 1.0
@@ -132,8 +133,119 @@ LTX25_ASSETS = {
 LTX25_AUDIO_VAE = "ltx-2.5-audio-vae-bf16.safetensors"
 LTX25_W4A8 = "ltx25_w4a8"
 LTX25_W4A8_CHECKPOINT = "ltx-2.5-22b-distilled-transformer-w4a8.safetensors"
-LTX25_W4A8_BYTES = 12520363000
 LTX25_MODELS = ("ltx25", LTX25_W4A8)
+
+
+@dataclass(frozen=True)
+class Optimization:
+    label: str
+    env: str
+    default: bool | int
+    help: str
+
+
+DEPTH_OPTIMIZATIONS = {
+    "dp2_stream_rgb": Optimization(
+        "原片 RGB 直读", "MMD_ENABLE_DP2_RGB_STREAM", True,
+        "Depth Pro 2 Base 与双眼合成直接读取 8 位原片帧流。关闭时先写原片 PNG。"),
+    "dp2_prefetch_rgb": Optimization(
+        "预读原片 RGB 帧", "MMD_DP2_PREFETCH_RGB", True,
+        "启用 RGB 直读时提前读取和缩放下一批原片帧，与估深并行。"),
+    "dp2_png_workers": Optimization(
+        "深度 PNG 写入线程数", "MMD_DP2_PNG_WORKERS", 0,
+        "控制无损深度图写盘并行度。自动时，原片直读用 4 线程，文件输入用 1 线程。"),
+    "dp2_png_sub_filter": Optimization(
+        "深度 PNG 使用 Sub 滤波", "MMD_DP2_PNG_SUB_FILTER", True,
+        "在支持此滤波的 OpenCV 中加快无损 PNG 写盘，保留深度值。"),
+    "iw3_gpu_rgb": Optimization(
+        "双眼合成在 GPU 转换 RGB", "MMD_IW3_GPU_RGB", True,
+        "启用 RGB 直读时，以 8 位字节上传原画，在 CUDA 上转换为浮点数。"),
+}
+EXTERIOR_OPTIMIZATIONS = {
+    "seam_preserve_contrast": Optimization(
+        "校正接缝时保留局部纹理对比", "MMD_SEAM_PRESERVE_CONTRAST", True,
+        "开启接缝亮度校正时，按局部平均亮度修正，保留细小纹理的对比。"),
+    "crop_texture_filter": Optimization(
+        "仅滤波最终可见的外围区域", "MMD_CROP_TEXTURE_FILTER", True,
+        "外围纹理简化适用时，仅对 VR180 投影会用到的区域滤波，并保留采样所需边缘。"),
+    "detail_channels_last": Optimization(
+        "优化外围动漫细节的显存布局", "MMD_DETAIL_CHANNELS_LAST", True,
+        "外围细节使用整帧推理时，采用 channels_last 布局以降低显存开销。"),
+    "crop_foreground_projection": Optimization(
+        "只投影双眼原片的有效行", "MMD_CROP_FOREGROUND_PROJECTION", True,
+        "在适用的 8 位曲面 VR180 中，缩小原片投影的计算范围，保留全部可见原画。"),
+}
+DELIVERY_OPTIMIZATIONS = {
+    "stream_vr180_projection": Optimization(
+        "流式 VR180 投影", "MMD_STREAM_VR180_PROJECTION", True,
+        "用于开启二维接缝融合和外围动漫细节的 8 位 VR180。使用曲率或非 1.00× 倍率时直接把双眼和细节层送入编码。失败时使用中间文件。"),
+    "guarded_projection": Optimization(
+        "单卡按镜头并行", "MMD_VR180_GUARDED_PROJECTION", False,
+        "开启流式投影时，让部分合成与扩画重叠。窗口超出并行范围或并行封装失败时改用串行流式投影。"),
+    "window_resume": Optimization(
+        "保留扩画窗口用于续跑", "MMD_ENABLE_WINDOW_CACHE", True,
+        "重试同一任务时复用已完成的扩画窗口，任务成功后清理。"),
+}
+LEGACY_OPTIMIZATION_CHOICES = ("seam_preserve_contrast", "stream_vr180_projection", "window_resume")
+# Keep the existing positional submit API order.
+OPTIMIZATIONS = {
+    **DEPTH_OPTIMIZATIONS,
+    **DELIVERY_OPTIMIZATIONS,
+    **EXTERIOR_OPTIMIZATIONS,
+}
+
+
+def optimization_default(name, *, env=None):
+    env = os.environ if env is None else env
+    setting = OPTIMIZATIONS[name]
+    value = env.get(setting.env)
+    if name == "window_resume" and env.get("MMD_DISABLE_WINDOW_CACHE"):
+        return False
+    if value is None:
+        return setting.default
+    if name == "dp2_png_workers":
+        return int(value)
+    return value == "1"
+
+
+def optimization_overrides(values, *, depth_model, outpaint_model):
+    applicable = {}
+    if depth_model:
+        applicable.update(DEPTH_OPTIMIZATIONS)
+    if outpaint_model:
+        applicable.update(EXTERIOR_OPTIMIZATIONS)
+        applicable.update(DELIVERY_OPTIMIZATIONS)
+    unknown = values.keys() - OPTIMIZATIONS.keys()
+    if unknown:
+        raise ValueError(f"未知流程优化参数 {sorted(unknown)}")
+    overrides = {}
+    for name in applicable:
+        value = values.get(name)
+        if value is None or (name in LEGACY_OPTIMIZATION_CHOICES and value == "auto"):
+            continue
+        setting = OPTIMIZATIONS[name]
+        if name == "dp2_png_workers":
+            if type(value) is not int or not 0 <= value <= 4:
+                raise ValueError(f"{setting.label}须为自动或 1–4")
+        else:
+            if name in LEGACY_OPTIMIZATION_CHOICES and value in ("enabled", "disabled"):
+                value = value == "enabled"
+            if type(value) is not bool:
+                raise ValueError(f"{setting.label}须为开关")
+        if value != optimization_default(name):
+            overrides[name] = value
+    return overrides
+
+
+def apply_optimization_environment(env, overrides):
+    for name, value in overrides.items():
+        variable = OPTIMIZATIONS[name].env
+        if name == "window_resume":
+            env.pop("MMD_DISABLE_WINDOW_CACHE", None)
+        if name == "dp2_png_workers" and value == 0:
+            env.pop(variable, None)
+        else:
+            env[variable] = str(int(value))
 
 
 def ltx25_path():
@@ -154,7 +266,7 @@ def ltx25_available(selection="ltx25"):
     diffusion = home / "models" / "diffusion_models"
     if selection == LTX25_W4A8:
         checkpoint = diffusion / LTX25_W4A8_CHECKPOINT
-        return checkpoint.is_file() and checkpoint.stat().st_size == LTX25_W4A8_BYTES
+        return checkpoint.is_file()
     return ((diffusion / LTX25_ASSETS["diffusion_models"]).is_file()
             and (home / "gguf_nodes" / "__init__.py").is_file())
 
@@ -163,7 +275,7 @@ def syfe_union_path():
     home = ltx25_path()
     if home:
         path = home / "models" / "loras" / SYFE_UNION
-        if path.is_file() and path.stat().st_size == 1711612856:
+        if path.is_file():
             return path
     return None
 

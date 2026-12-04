@@ -25,10 +25,11 @@ def align_one(
         src = orient(target, side)
         ref = [orient(image, side) for image in donors]
         gray = np.ascontiguousarray(orient(gray_target, side))
-        grayref = [orient(image, side) for image in gray_donors]
         out = orient(canvas, side)
         cons = orient(valid, side)
         h, w = gray.shape
+        search_width = min(w, 111)
+        grayref = [np.ascontiguousarray(orient(image, side)[:, :search_width]) for image in gray_donors]
         for v0 in range(0, h - 23, 16):
             n = min(32, h - v0)
             # Leave the five real pixels nearest the boundary out of matching.
@@ -36,13 +37,13 @@ def align_one(
             if crop.std() < 4:
                 continue
             candidates = []
+            lo = max(v0 - 42, 0)
+            hi = min(v0 + n + 42, h)
+            scores = np.empty((hi - lo - n + 1, search_width - crop.shape[1] + 1), dtype=np.float32)
             for j, d in enumerate(grayref):
                 if abs(target_index - donor_indices[j]) < 4:
                     continue
-                lo = max(v0 - 42, 0)
-                hi = min(v0 + n + 42, h)
-                s = d[lo:hi, :111]
-                scores = cv.matchTemplate(s, crop, cv.TM_CCOEFF_NORMED)
+                scores = cv.matchTemplate(d[lo:hi], crop, cv.TM_CCOEFF_NORMED, result=scores)
                 _, score, _, (x, y) = cv.minMaxLoc(scores)
                 dx = x - 5
                 dy = lo + y - v0

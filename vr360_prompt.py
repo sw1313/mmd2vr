@@ -5,6 +5,8 @@ import json
 import time
 from uuid import uuid4
 
+from requests.exceptions import ConnectionError as HttpConnectionError, Timeout as HttpTimeout
+
 
 class PromptError(RuntimeError):
     def __init__(self, message, nodes=()):
@@ -83,8 +85,17 @@ def execute_prompt(instance, graph, http, *, profile=False):
     if job is None:
         job = prompt_id(http.post(url + "/prompt", json={"prompt": graph}, timeout=30))
 
+    delayed = False
     while process.poll() is None and time.monotonic() - start < 3600:
-        item = http.get(url + "/history/" + job, timeout=25).json().get(job)
+        try:
+            item = http.get(url + "/history/" + job, timeout=25).json().get(job)
+        except (HttpConnectionError, HttpTimeout):
+            # A long GPU kernel can stall ComfyUI's status endpoint while the prompt remains in flight.
+            if not delayed and process.poll() is None:
+                print("VR360 推理状态查询暂未响应，继续等待当前窗口", flush=True)
+                delayed = True
+            time.sleep(1)
+            continue
         if item:
             status = item["status"]
             events = dict(status["messages"])

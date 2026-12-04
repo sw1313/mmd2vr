@@ -15,7 +15,9 @@
 - 安装 [RIFE 4.9 权重](docs/models.md#可选的-rife-49-画外插帧)后，内置 LTX‑2.5 质量档为画外运动区域使用 RIFE 补帧。
 - 「局部脸参考」默认开启，只对位置与朝向都能校验的单人出框脸补充参考，需要自动切分、原片参考掩码和 DWPose。
 - 批量提交会检查已有成片，符合源文件、格式、时长和视场的结果会跳过。单片可主动重新提交。候选成片经解码校验后发布。
-- 「运行监控」和「任务队列」都可暂停或继续领取任务。暂停时保留排队任务，已领取的任务继续完成。
+- 「运行监控」和「任务队列」都可暂停或继续领取任务。停止后可将同一素材重新加入队列。
+- 「投影与续跑」提供流式投影、单卡按镜头并行和扩画窗口续跑开关。符合并行条件时重叠扩画与封装，长窗口按流水线能力交接或改用串行流式投影。
+- 公开版默认使用 `VDA_Metric_L`。支持导入外部深度图，也可自行配备可选的 Depth Pro 2 Base。
 
 ## Windows
 
@@ -38,16 +40,17 @@
 cp .env.example .env
 mkdir -p input output state models
 docker compose build
-docker compose run --rm worker nvidia-smi
+docker compose run --rm app nvidia-smi
 docker compose up -d
 docker compose ps
 ```
 
-示例端口只绑定回环地址。需要从其他设备访问时，在 `.env` 中设置自己的 `MMD_BIND_IP`，并控制访问范围。WebUI 与转制服务共享 `state` 和 `models`。较长视频的临时文件可能显著大于原片。
+示例端口只绑定回环地址。需要从其他设备访问时，在 `.env` 中设置自己的 `MMD_BIND_IP`，并控制访问范围。WebUI 和转制进程在同一个容器中运行，共用挂载的 `state` 和 `models`。从旧双容器版升级时，先暂停派发并等待当前任务结束，再用 `docker compose up -d --remove-orphans` 切换。较长视频的临时文件可能显著大于原片。
 
 ## 实测与依赖
 
 - [当前版本测试与耗时](docs/benchmarks.md)
+- [跨模型流式投影、并行与续跑实测](docs/experiment-projection-resume.md)
 - [群晖 W4A8、显存预留与整片提速实测](docs/experiment-nas-w4a8.md)
 - [LTX‑2.5 七项画质试验与 RIFE 上线计时](docs/experiment-ltx25-quality.md)
 - [历史实验档案 · 采用、放弃与未完成的方案](docs/experiment-history.md)

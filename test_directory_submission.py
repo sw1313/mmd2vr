@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,6 +39,15 @@ class DirectorySubmissionTests(unittest.TestCase):
             )
         )
         e.initialize()
+
+    def test_public_depth_default_stays_metric_l_with_optional_model_installed(self):
+        with patch("iw3_depth_pro.available", return_value=True):
+            components = app.build().get_config_file()["components"]
+        dropdown = next(c["props"] for c in components if c["props"].get("label") == "视频深度模型")
+        self.assertEqual(dropdown["value"], "VDA_Metric_L")
+        self.assertIn(e.iw3_depth_pro.MODEL, {value for _, value in dropdown["choices"]})
+        _, packed = e.prepare_job(self.src / "集合/a.mp4")
+        self.assertEqual(json.loads(packed)["model"], "VDA_Metric_L")
 
     def test_queue_pause_persists_and_resume_claims_the_oldest_job(self):
         first = e.enqueue(self.src / "集合/a.mp4")
@@ -217,7 +227,7 @@ class DirectorySubmissionTests(unittest.TestCase):
 
     def test_extended_controls_roundtrip_in_single_and_directory_submissions(self):
         import inspect
-        from vr360_options import BASE_FIELDS, CONTROLS, GROUPS
+        from vr360_options import BASE_FIELDS, CONTROLS, GROUPS, OPTIMIZATIONS
 
         visible = [key for group in GROUPS.values() for key in group]
         self.assertCountEqual(visible, [*BASE_FIELDS, *CONTROLS])
@@ -226,7 +236,8 @@ class DirectorySubmissionTests(unittest.TestCase):
                          [*(k for k in CONTROLS if k not in ("front_only", "union_variant",
                                                             "opening_window_frames", "generation_order")), "outpaint_model",
                           *app.H3_FIELDS, "front_only", "view_zoom", "union_variant",
-                          "opening_window_frames", "generation_order", "external_depth_path"])
+                          "opening_window_frames", "generation_order", "external_depth_path",
+                          *OPTIMIZATIONS])
         changes = dict(guide_extension_enabled=False, guide_extension_width=48, guide_extension_margin=20,
                        guide_extension_blur=4, guide_extension_contrast=50,
                        seam_luma=False, seam_strength=.65, observed_edges=False, observed_strength=.3,
@@ -426,3 +437,135 @@ class DirectorySubmissionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.enqueue_many(["集合/a.mp4", "消失.mp4"])
         self.assertEqual(e.rows(), [])
+
+    def test_stop_button_uses_named_route_when_event_indices_change(self):
+        from fastapi.testclient import TestClient
+        from gradio.routes import App
+
+        running = e.enqueue(self.src / "集合/a.mp4")
+        queued = e.enqueue(self.src / "其他/b.mov")
+        self.assertEqual(e.claim_next_job()["id"], running)
+
+        blocks = app.build()
+        indices = {fn.api_name: index for index, fn in blocks.fns.items()}
+        stop = indices["stop_queue"]
+        stale = indices["preview_source"]
+        self.assertNotEqual(stop, stale)
+        client = TestClient(App.create_app(blocks, app_kwargs=app.launch_app_kwargs(blocks), mcp_server=False))
+
+        for endpoint in ("/gradio_api/run/preview_source", "/gradio_api/queue/join"):
+            reply = client.post(endpoint, json={"data": [], "fn_index": stop})
+            self.assertEqual(reply.status_code, 409)
+            self.assertEqual(app.get_job(running)["cancel"], 0)
+            self.assertEqual(app.get_job(queued)["status"], "queued")
+
+        reply = client.post("/gradio_api/run/stop_queue", json={
+            "data": [], "fn_index": stale, "session_hash": "cached-webui",
+        })
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertIn("已取消 1 个排队任务", reply.json()["data"][0])
+        self.assertEqual(app.get_job(running)["cancel"], 1)
+        self.assertEqual(app.get_job(queued)["status"], "cancelled")
+
+    def test_stopped_directory_can_be_submitted_again(self):
+        with e.FileLock(e.STATE / "worker.lock", timeout=0):
+            app.change_queue_pause(True)
+            unrelated = e.enqueue(self.src / "其他/b.mov")
+            _, first = self.submit(self.src, listing_root="集合")
+            self.assertIn("已取消 3 个排队任务", app.stop_queue_api())
+
+            summary, same = self.submit(self.src, listing_root="集合")
+            self.assertEqual(first, same)
+            self.assertIn("本次入队 2 个", summary)
+            self.assertIn("队列已暂停", summary)
+            self.assertIn("本次入队 0 个", self.submit(self.src, listing_root="集合")[0])
+            self.assertEqual(app.get_job(unrelated)["status"], "cancelled")
+            self.assertIsNone(e.claim_next_job())
+            app.change_queue_pause(False)
+            self.assertEqual(e.claim_next_job()["id"], first)
+            self.assertFalse(app.get_job(first)["cancel"])
+
+    def test_submit_during_stop_requeues_after_worker_releases_the_job(self):
+        path = self.src / "集合/a.mp4"
+        key = e.enqueue(path)
+        handled = []
+
+        def process(current, spec):
+            handled.append(current)
+            if len(handled) == 2:
+                raise KeyboardInterrupt
+            e.stop_queue()
+            self.assertEqual(e.enqueue_many([path]), ([key], 1))
+            self.assertEqual(e.enqueue_many([path]), ([key], 0))
+            self.assertIn("完成后重新入队", app.live_progress()[0])
+            self.assertIsNone(e.claim_next_job())
+            raise e.Cancelled()
+
+        with patch.object(e, "transcode", side_effect=process):
+            with self.assertRaises(KeyboardInterrupt):
+                e.worker()
+        self.assertEqual(handled, [key, key])
+        self.assertFalse(app.get_job(key)["cancel"])
+        self.assertFalse(app.get_job(key)["restart_requested"])
+
+    def test_second_stop_clears_pending_resubmission(self):
+        path = self.src / "集合/a.mp4"
+        key = e.enqueue(path)
+        self.assertEqual(e.claim_next_job()["id"], key)
+        e.stop_queue()
+        self.assertEqual(e.enqueue_many([path]), ([key], 1))
+        e.stop_queue()
+        with e.db() as db:
+            e.finish_stopped_job(db, app.get_job(key), "interrupted", "上次运行中断")
+        self.assertEqual(app.get_job(key)["status"], "cancelled")
+        self.assertIsNone(e.claim_next_job())
+
+    def test_optimization_controls_reach_the_worker_and_keep_legacy_defaults(self):
+        from vr360_options import OPTIMIZATIONS, apply_optimization_environment, optimization_default
+
+        self.enterContext(patch.dict(os.environ, {"MMD_VR180_GUARDED_PROJECTION": "1"}))
+        for setting in OPTIMIZATIONS.values():
+            if setting.env != "MMD_VR180_GUARDED_PROJECTION":
+                os.environ.pop(setting.env, None)
+        self.enterContext(patch("vr360_options.ltx25_available", return_value=True))
+        self.enterContext(patch("iw3_depth_pro.available", return_value=True))
+
+        blocks = app.build()
+        submit = next(fn for fn in blocks.fns.values() if fn.api_name == "submit")
+        fields = submit.inputs[-len(OPTIMIZATIONS):]
+        self.assertEqual([field.label for field in fields], [opt.label for opt in OPTIMIZATIONS.values()])
+        defaults = {name: field.value for name, field in zip(OPTIMIZATIONS, fields)}
+        self.assertEqual(defaults, {name: optimization_default(name) for name in OPTIMIZATIONS})
+        self.assertTrue(all(isinstance(field, gr.Checkbox)
+                            for name, field in zip(OPTIMIZATIONS, fields) if name != "dp2_png_workers"))
+        source = self.src / "集合/a.mp4"
+        inputs = dict(model=e.iw3_depth_pro.MODEL, mode="VR180 110°", auto_stage=True,
+                      outpaint_model="ltx25_w4a8")
+        self.assertEqual(e.prepare_job(source, **inputs, optimizations=defaults),
+                         e.prepare_job(source, **inputs))
+        changes = {name: 2 if name == "dp2_png_workers" else not optimization_default(name)
+                   for name in OPTIMIZATIONS}
+        _, key = submit.fn(source, 3.5, 0, output_path=self.out, **inputs, **changes)
+        spec = json.loads(app.get_job(key)["spec"])
+        self.assertEqual(spec["optimizations"], changes)
+        env = dict(os.environ)
+        apply_optimization_environment(env, spec["optimizations"])
+        self.assertEqual({setting.env: env[setting.env] for setting in OPTIMIZATIONS.values()},
+                         {setting.env: str(int(changes[name]))
+                          for name, setting in OPTIMIZATIONS.items()})
+        self.assertEqual(os.environ["MMD_VR180_GUARDED_PROJECTION"], "1")
+        _, cinema = e.prepare_job(source, model=e.iw3_depth_pro.MODEL, optimizations=changes)
+        self.assertEqual(set(json.loads(cinema)["optimizations"]), set(app.DEPTH_OPTIMIZATIONS))
+        _, h3 = e.prepare_job(source, mode="VR180 110°", auto_stage=True, outpaint_model="h3",
+                              optimizations=changes)
+        self.assertEqual(set(json.loads(h3)["optimizations"]),
+                         app.EXTERIOR_OPTIMIZATIONS.keys() | app.DELIVERY_OPTIMIZATIONS.keys())
+        for model in ("h3", "ltx2", "ltx25"):
+            with self.subTest(model=model):
+                disabled = {"stream_vr180_projection": "disabled", "window_resume": "disabled",
+                            "seam_preserve_contrast": "disabled", "guarded_projection": False}
+                _, packed = e.prepare_job(source, mode="VR180 110°", auto_stage=True, outpaint_model=model,
+                                          optimizations=disabled)
+                self.assertEqual(json.loads(packed)["optimizations"], dict.fromkeys(disabled, False))
+        with self.assertRaisesRegex(ValueError, "线程数"):
+            e.prepare_job(source, **inputs, optimizations={"dp2_png_workers": 8})

@@ -31,9 +31,25 @@ skip_mapper: true
 
 [iw3 外部深度格式](https://github.com/nagadomi/nunif/issues/97#issuecomment-2027349722)
 
+### 可选 Depth Pro 2 Base
+
+公开版默认使用 `VDA_Metric_L`。已有可用的 Depth Pro 2 Base 安装时，可以将运行库和权重放在模型根目录的 `depth-pro-2/`，再创建空文件 `depth-pro-2/enabled`。适配器识别以下目录结构。
+
+```text
+depth-pro-2/
+  enabled
+  depthpro2-b-xb7m9egktw.pt
+  depthpro2-fov-ew55zg4kq7.pt
+  runtime/
+    depth_pro_2/
+      model.py
+```
+
+运行库、权重和所需依赖由用户按上游说明准备，项目发行包只提供调用适配器。重新打开 WebUI 后可在视频深度模型中选择 Depth Pro 2 Base。适配器用于 8 位 SDR，较高位深的 SDR 输入切回 Metric‑L。也可在外部执行深度估计并以 iw3 YAML 导入。[Depth Pro 2 上游](https://github.com/apple-aiml-research/ml-depth-pro-2)
+
 ## ComfyUI 运行环境
 
-Docker worker 会安装项目使用的 ComfyUI 提交。Windows 可另行准备同一提交及其 CUDA PyTorch 和 Python 依赖，然后在启动前设置 `MMD_COMFY` 为 ComfyUI 目录，`MMD_STAGE_PYTHON` 为其 Python 解释器。H3 在 Windows 使用 `MMD_H3_PYTHON`，可以指向同一个环境。该环境还需安装 `onnxruntime-gpu`、`opencv-python-headless` 和 `gguf`。[ComfyUI 固定提交](https://github.com/Comfy-Org/ComfyUI/tree/0072b8680dd2db0b6d68c06f718fa33bd92a728c)
+Docker 镜像提供已验证的 ComfyUI 环境。Windows 可以复用现有兼容环境，在启动前将 `MMD_COMFY` 指向 ComfyUI 目录，并将 `MMD_STAGE_PYTHON` 指向其 Python 解释器。H3 在 Windows 使用 `MMD_H3_PYTHON`，可以指向同一个环境。该环境还需安装 `onnxruntime-gpu`、`opencv-python-headless` 和 `gguf`。[ComfyUI](https://github.com/Comfy-Org/ComfyUI)
 
 ## LTX 共享文件
 

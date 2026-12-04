@@ -114,9 +114,10 @@ def validate_depth_images(package, source_size):
         raise ValueError("深度图和原片的宽高比不一致")
 
 
-def write_import_manifest(work, package, rgb_dir, rate):
-    rgb_frames = numbered_pngs(rgb_dir)
-    if [path.stem for path in rgb_frames] != [path.stem for path in package.frames]:
+def write_import_manifest(work, package, rgb_dir, rate, *, stream_rgb=False):
+    rgb_frames = ([f"{index:08d}" for index in range(len(package.frames))] if stream_rgb else
+                  [path.stem for path in numbered_pngs(rgb_dir)])
+    if rgb_frames != [path.stem for path in package.frames]:
         raise ValueError(f"深度图和原片帧序不一致，原片 {len(rgb_frames)} 帧，深度 {len(package.frames)} 帧")
     target = work / "iw3_import.yml"
     # Only pass paths chosen by the application to iw3. Source audio is handled by the caller.

@@ -210,6 +210,13 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
     left = (1280 - width) // 2
     weights = np.stack(gate)[:, :, left // 32:(left + width) // 32]
     np.save(tmp / (uid + "-mask.npy"), weights.astype("float32"))
+    # Keep the full panorama for fitting and masks. Render only the columns
+    # written to the guide.
+    columns = slice(left, left + width)
+    rays = np.ascontiguousarray(rays[:, columns])
+    alpha = np.ascontiguousarray(alpha[:, columns])
+    remap_x = np.ascontiguousarray(geom.px[:, columns])
+    remap_y = np.ascontiguousarray(geom.py[:, columns])
     with writer(tmp / (uid + "-depth.mkv"), width, 640, fps, LOSSLESS) as stream:
         indices = range(len(depth) - 1, -1, -1) if reverse else range(len(depth))
         for i in indices:
@@ -218,7 +225,7 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
             v = np.median(fits[max(0, i - radius) : i + radius + 1], axis=0)
             surface = np.clip(np.maximum(v[3], rays @ v[:3]), 0, 1)
             erp = cv.remap(
-                dep, geom.px, geom.py, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
+                dep, remap_x, remap_y, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
             )
             image = np.rint(255 * (erp * alpha + surface * (1 - alpha))).astype("uint8")
-            stream.write(cv.cvtColor(image[:, left:left + width], cv.COLOR_GRAY2BGR).tobytes())
+            stream.write(cv.cvtColor(image, cv.COLOR_GRAY2BGR).tobytes())

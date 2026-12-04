@@ -17,9 +17,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from filelock import FileLock, Timeout
 
+import iw3_depth_pro
 import iw3_external_depth
 import vr180
-from vr360_options import VIEW_ZOOM_RANGE, style_options
+from vr360_options import VIEW_ZOOM_RANGE, apply_optimization_environment, optimization_default, optimization_overrides, style_options
 
 ROOT = Path(__file__).resolve().parent
 STATE = Path(os.getenv("MMD_STATE", ROOT / ".runtime/state")).resolve()
@@ -47,10 +48,10 @@ STAGE_METHODS = {
     "仅用空舞台（无匹配用环境光）": REFERENCE_STAGE,
 }
 WIDTHS = (0, 1280, 1920, 2560)  # 0 selects the automatic output size.
-MODELS_ALLOWED = {"VDA_S", "VDA_Metric_S", "VDA_Metric_L", iw3_external_depth.MODEL}
+MODELS_ALLOWED = {"VDA_S", "VDA_Metric_S", "VDA_Metric_L", iw3_external_depth.MODEL, iw3_depth_pro.MODEL}
 VERSION = "q2-1.0-92c294e"
 OUTPUT_NAME = re.compile(
-    r"(?P<stem>.+)_(?:[ABC]|D\d+(?:\.\d+)?)(?P<depth_tag>_Metric[LS]|_ExtDepth)?_(?P<key>[0-9a-f]{8})"
+    r"(?P<stem>.+)_(?:[ABC]|D\d+(?:\.\d+)?)(?P<depth_tag>_Metric[LS]|_ExtDepth|_DP2Base)?_(?P<key>[0-9a-f]{8})"
     r"(?:_Zoom\d+(?:\.\d+)?)?(?:_Center)?(?:_Curve\d+)?"
     r"_(?:(?:H3|LTX25|LTX25W4A8|VR360A|VACE|PlateOnly|Stage)_)?"
     r"(?:(?:FOV(?P<angle>75|100|110)_LR_180)|LRF_Full_SBS)\.mp4",
@@ -79,8 +80,11 @@ def initialize():
             id TEXT PRIMARY KEY, spec TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL DEFAULT '',
             result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
             updated REAL NOT NULL, cancel INTEGER NOT NULL DEFAULT 0)""")
-        if "scan_existing" not in {column["name"] for column in c.execute("PRAGMA table_info(jobs)")}:
+        columns = {column["name"] for column in c.execute("PRAGMA table_info(jobs)")}
+        if "scan_existing" not in columns:
             c.execute("ALTER TABLE jobs ADD COLUMN scan_existing INTEGER NOT NULL DEFAULT 0")
+        if "restart_requested" not in columns:
+            c.execute("ALTER TABLE jobs ADD COLUMN restart_requested INTEGER NOT NULL DEFAULT 0")
         c.execute("""CREATE TABLE IF NOT EXISTS job_progress (
             job TEXT PRIMARY KEY, step INTEGER NOT NULL, frames INTEGER NOT NULL,
             log_offset INTEGER NOT NULL)""")
@@ -195,7 +199,7 @@ def prepare_job(
     length=0,
     profile="轻立体",
     width=0,
-    model="VDA_S",
+    model="VDA_Metric_L",
     pilot="",
     mode=CINEMA,
     curvature=0,
@@ -216,6 +220,7 @@ def prepare_job(
     anime_detail=True,
     view_zoom=1.0,
     external_depth_path=None,
+    optimizations=None,
     **style,
 ):
     path = source(rel)
@@ -224,6 +229,8 @@ def prepare_job(
         raise ValueError("起点与时长应为非负数")
     if width not in WIDTHS or mode not in MODES or model not in MODELS_ALLOWED:
         raise ValueError("无效预设")
+    if model == iw3_depth_pro.MODEL and not iw3_depth_pro.available(MODELS):
+        raise ValueError("尚未配置供研究使用的 Depth Pro 2 Base")
     if isinstance(curvature, bool) or curvature not in range(101):
         raise ValueError("横向曲率须为 0–100 的整数百分比")
     if not isinstance(keep_center, bool):
@@ -302,6 +309,13 @@ def prepare_job(
             spec["curvature"] = int(curvature)
             if keep_center:
                 spec["keep_center"] = True
+    if optimizations:
+        settings = optimization_overrides(
+            optimizations, depth_model=model == iw3_depth_pro.MODEL,
+            outpaint_model=style.get("outpaint_model", "ltx2") if "vr360" in spec else None,
+        )
+        if settings:
+            spec["optimizations"] = settings
     packed = json.dumps(spec, ensure_ascii=False, sort_keys=True)
     key = hashlib.sha256(packed.encode()).hexdigest()[:16]
     return key, packed
@@ -322,12 +336,19 @@ def insert_jobs(jobs, scan_existing=None):
             if inserted:
                 queued += 1
                 continue
-            row = c.execute("SELECT status,result FROM jobs WHERE id=?", (key,)).fetchone()
-            if row["status"] == "done" and not Path(row["result"]).is_file():
+            row = c.execute(
+                "SELECT status,result,cancel,restart_requested FROM jobs WHERE id=?", (key,)
+            ).fetchone()
+            if row["status"] == "cancelled" or (row["status"] == "done" and not Path(row["result"]).is_file()):
                 c.execute(
-                    "UPDATE jobs SET status='queued', stage='', result='', updated=?,scan_existing=? WHERE id=?",
-                    (now, scan, key),
+                    """UPDATE jobs SET status='queued',stage='',result='',error='',cancel=0,
+                       restart_requested=0,created=?,updated=?,scan_existing=? WHERE id=?""",
+                    (now, now, scan, key),
                 )
+                queued += 1
+            elif row["status"] == "running" and row["cancel"] and not row["restart_requested"]:
+                c.execute("UPDATE jobs SET restart_requested=1,updated=?,scan_existing=? WHERE id=?",
+                          (now, scan, key))
                 queued += 1
     return [key for key, _ in jobs], queued
 
@@ -398,7 +419,7 @@ def completed_output(spec, index=None, require_known_source=False):
             for old in related
         ):
             continue
-        if custom and not any(old == spec for old in related):
+        if custom and spec not in related:
             continue
         if require_known_source and not related:
             continue
@@ -467,13 +488,13 @@ def control(key, action):
     with db() as c:
         if action == "cancel":
             n = c.execute(
-                """UPDATE jobs SET cancel=1, updated=?, status=CASE WHEN status='queued'
+                """UPDATE jobs SET cancel=1, restart_requested=0, updated=?, status=CASE WHEN status='queued'
                           THEN 'cancelled' ELSE status END WHERE id=? AND status IN ('queued','running')""",
                 (time.time(), key),
             ).rowcount
         elif action == "retry":
             n = c.execute(
-                """UPDATE jobs SET status='queued', stage='', error='', cancel=0, updated=?
+                """UPDATE jobs SET status='queued', stage='', error='', cancel=0, restart_requested=0, updated=?
                           WHERE id=? AND status IN ('failed','interrupted','cancelled')""",
                 (time.time(), key),
             ).rowcount
@@ -490,11 +511,11 @@ def stop_queue():
             (time.time(),),
         ).rowcount
         running = c.execute(
-            "UPDATE jobs SET cancel=1,updated=? WHERE status='running'", (time.time(),)
+            "UPDATE jobs SET cancel=1,restart_requested=0,updated=? WHERE status='running'", (time.time(),)
         ).rowcount
     if running:
-        return f"正在停止转制并释放 GPU，另已取消 {queued} 个排队任务。"
-    return f"已取消 {queued} 个排队任务。当前没有运行中的转制进程。"
+        return f"正在停止转制并释放 GPU，另已取消 {queued} 个排队任务。可重新将所选素材加入队列。"
+    return f"已取消 {queued} 个排队任务。可重新将所选素材加入队列。"
 
 
 def probe(path):
@@ -764,7 +785,17 @@ def transcode(key, s):
     ten = any(bit in v.get("pix_fmt", "") for bit in ("10", "12", "16"))
     pix = "yuv420p10le" if ten else "yuv420p"
     external = s.get("external_depth")
-    if s["model"] == iw3_external_depth.MODEL:
+    model = s["model"]
+    job_env = dict(os.environ)
+    apply_optimization_environment(job_env, s.get("optimizations", {}))
+    use_base = model == iw3_depth_pro.MODEL and not is_over_eight_bit(v)
+    stream_rgb = use_base and job_env.get("MMD_ENABLE_DP2_RGB_STREAM", "1") == "1"
+    base_fallback = model == iw3_depth_pro.MODEL and not use_base
+    if base_fallback:
+        model = "VDA_Metric_L"
+    if use_base and not iw3_depth_pro.available(MODELS):
+        raise ValueError("Depth Pro 2 Base 研究环境未配置")
+    if model == iw3_external_depth.MODEL:
         if not external:
             raise ValueError("任务缺少外部深度配置")
         depth_path = media_path(external["manifest"], INPUT)
@@ -775,12 +806,14 @@ def transcode(key, s):
     name = s["pilot"] or path.stem[:65]
     strength = divergence(s["profile"])
     level = {1.0: "A", 2.0: "B", 3.0: "C"}.get(strength, f"D{strength:.1f}")
-    if s["model"] == "VDA_Metric_L":
+    if model == "VDA_Metric_L":
         level += "_MetricL"
-    elif s["model"] == "VDA_Metric_S":
+    elif model == "VDA_Metric_S":
         level += "_MetricS"
     elif external:
         level += "_ExtDepth"
+    elif use_base:
+        level += "_DP2Base"
     folder = job_output_folder(s)
     folder.mkdir(parents=True, exist_ok=True)
     suffix = f"FOV{angle}_LR_180" if angle else "LRF_Full_SBS"
@@ -809,7 +842,7 @@ def transcode(key, s):
     ]
     frames = max(1, round(length * rate))
     env = dict(
-        os.environ,
+        job_env,
         NUNIF_HOME=str(MODELS),
         PYTHONUTF8="1",
         PYTHONUNBUFFERED="1",
@@ -850,31 +883,42 @@ def transcode(key, s):
         run_step(key, "准备片段", cmd, 1, frames)
         iw3_input = clip
         model_args = [
-            "--depth-model", s["model"], "--scene-detect", "--ema-normalize",
+            "--depth-model", model, "--scene-detect", "--ema-normalize",
             "--max-fps", "120", "--resolution", "392",
         ]
         stereo_title = f"估深与双眼合成（立体强度 {strength:.1f}）"
-        if external:
+        if base_fallback:
+            stereo_title = f"高位深原片 · Metric-L 与双眼合成（立体强度 {strength:.1f}）"
+        if external or use_base:
             rgb_dir = work / "iw3-rgb"
             rgb_dir.mkdir()
-            first = depth_package.frames[0].stem
-            pattern = rgb_dir / f"%0{len(first)}d.png"
-            run_step(
-                key, "为外部深度准备原片帧",
-                common + [
-                    "-i", clip, "-map", "0:v:0", "-fps_mode", "passthrough",
-                    "-pix_fmt", "rgb24", "-threads", "4", "-compression_level", "1",
-                    "-start_number", int(first), pattern,
-                ],
-                1, frames,
-            )
-            iw3_input = iw3_external_depth.write_import_manifest(work, depth_package, rgb_dir, rate)
+            if not stream_rgb:
+                first = depth_package.frames[0].stem if external else "00000000"
+                pattern = rgb_dir / f"%0{len(first)}d.png"
+                run_step(
+                    key, "为外部深度准备原片帧",
+                    common + [
+                        "-i", clip, "-map", "0:v:0", "-fps_mode", "passthrough",
+                        "-pix_fmt", "rgb24", "-threads", "4", "-compression_level", "1",
+                        "-start_number", int(first), pattern,
+                    ],
+                    1, frames,
+                )
+            if use_base:
+                run_step(
+                    key, "Depth Pro 2 Base 估深",
+                    [sys.executable, ROOT / "iw3_depth_pro.py", clip,
+                     *([] if stream_rgb else [rgb_dir]), work, rate, MODELS],
+                    2, frames, env, ROOT,
+                )
+                depth_package = iw3_external_depth.read_package(work / "estimated-depth.yml", path)
+            iw3_input = iw3_external_depth.write_import_manifest(work, depth_package, rgb_dir, rate, stream_rgb=stream_rgb)
             model_args = []
-            stereo_title = f"导入外部深度与双眼合成（立体强度 {strength:.1f}）"
+            label = "Depth Pro 2 Base" if use_base else "导入外部深度"
+            stereo_title = f"{label}与双眼合成（立体强度 {strength:.1f}）"
+        iw3_cmd = [sys.executable, ROOT / "iw3_rgb_stream.py", clip] if stream_rgb else [sys.executable, "-m", "iw3"]
         cmd = [
-            sys.executable,
-            "-m",
-            "iw3",
+            *iw3_cmd,
             "-i",
             iw3_input,
             "-o",
@@ -910,90 +954,64 @@ def transcode(key, s):
         if external and iw3_external_depth.read_package(depth_path, path).signature != external["signature"]:
             raise ValueError("外部深度在合成期间已变化，请重新提交任务")
         final = work / "final.mp4"
-        stage_path = None
-        if angle and s.get("stage_version"):
-            context_stage = s["stage_version"] == CONTEXT_STAGE
-            baseline = s["stage_version"] == VR360_A
-            run_step(
-                key,
-                "H3 FL2VA 连续原帧扩画" if s.get("vr360", {}).get("outpaint_model") == "h3" else "VR360 A 连续原帧扩画" if baseline else "含角色视频扩画与边缘融合" if context_stage else "自动舞台扩画与跟踪",
-                [
-                    sys.executable,
-                    "-u",
-                    ROOT / ("stage_vr360.py" if baseline else "stage_context.py" if context_stage else "stage_background.py"),
-                    work,
-                    key,
-                    size.eye_width,
-                    angle,
-                    rate,
-                ],
-                3,
-                frames,
-                env,
-            )
-            stage_path = work / "stage.mkv"
-        projection_step = 4 if stage_path else 3
-        set_stage(key, "准备投影和封装", projection_step)
-        if angle:
-            encoded = video(probe(stereo))
-            video_args = vr180.projection_args(
-                w,
-                h,
-                angle,
-                size.eye_width,
-                rate,
-                ten,
-                curvature=curvature,
-                keep_center=s.get("keep_center", False),
-                view_zoom=view_zoom,
-                work=work,
-                stage_path=stage_path,
-                stereo_stage=s.get("stage_version") == VR360_A,
-                detail_path=work / "vr360-detail.mkv" if s.get("vr360", {}).get("anime_detail") else None,
-                colorspace=encoded.get("color_space"),
-            )
-            for param, field in [
-                ("-colorspace", "color_space"),
-                ("-color_trc", "color_transfer"),
-                ("-color_primaries", "color_primaries"),
-                ("-color_range", "color_range"),
-            ]:
-                if encoded.get(field) not in (None, "unknown", "unspecified"):
-                    video_args.extend([param, encoded[field]])
-        else:
-            video_args = ["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"]
-        cmd = common + [
-            "-i",
-            stereo,
-            "-i",
-            clip,
-            *video_args,
-            "-map",
-            "1:a:0?",
-            "-tag:v",
-            "hvc1",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "256k",
-            final,
-        ]
-        title = "VR180 投影与封装" if angle else "封装音轨"
+        stage_path = work / "stage.mkv" if angle and s.get("stage_version") else None
         opts = s.get("vr360", {})
-        if stage_path and opts.get("contour_enabled") and opts["contour_strength"] > 0:
-            cmd = vr180.contour_command(
-                cmd, work, stereo, clip, w, h, angle, size.eye_width, rate, ten,
-                curvature, encoded, opts["contour_strength"], opts["contour_width"],
-                view_zoom=view_zoom,
-            )
-            title = "VR180 投影、二维外围接缝融合与封装"
-        run_step(
-            key,
-            title,
-            cmd,
-            projection_step,
-            frames,
-        )
+        baseline = s.get("stage_version") == VR360_A
+        contour = stage_path and opts.get("contour_enabled") and opts["contour_strength"] > 0
+        streamed = (bool(contour) and baseline and not ten and (curvature or view_zoom != 1)
+                    and opts.get("anime_detail")
+                    and optimization_default("stream_vr180_projection", env=env))
+        projection_step = 4 if stage_path else 3
+
+        def projection_command(packed_layers=False):
+            if angle:
+                encoded = video(probe(stereo))
+                video_args = vr180.projection_args(
+                    w, h, angle, size.eye_width, rate, ten,
+                    curvature=curvature, keep_center=s.get("keep_center", False), view_zoom=view_zoom,
+                    work=work, stage_path=stage_path, stereo_stage=baseline,
+                    detail_path=work / "vr360-detail.mkv" if opts.get("anime_detail") else None,
+                    colorspace=encoded.get("color_space"), packed_layers=packed_layers,
+                    crop_foreground=env.get("MMD_CROP_FOREGROUND_PROJECTION", "1") == "1",
+                )
+                for param, field in [
+                    ("-colorspace", "color_space"),
+                    ("-color_trc", "color_transfer"),
+                    ("-color_primaries", "color_primaries"),
+                    ("-color_range", "color_range"),
+                ]:
+                    if encoded.get(field) not in (None, "unknown", "unspecified"):
+                        video_args.extend([param, encoded[field]])
+            else:
+                video_args = ["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"]
+            command = common + ["-i", stereo, "-i", clip, *video_args, "-map", "1:a:0?",
+                                "-tag:v", "hvc1", "-c:a", "aac", "-b:a", "256k", final]
+            title = "VR180 投影与封装" if angle else "封装音轨"
+            if contour:
+                command = vr180.contour_command(
+                    command, work, stereo, clip, w, h, angle, size.eye_width, rate, ten,
+                    curvature, encoded, opts["contour_strength"], opts["contour_width"],
+                    view_zoom=view_zoom,
+                )
+                title = "VR180 投影、二维外围接缝融合与封装"
+            return command, title
+
+        if stage_path:
+            context_stage = s["stage_version"] == CONTEXT_STAGE
+            script = "stage_vr360.py" if baseline else "stage_context.py" if context_stage else "stage_background.py"
+            stage_title = ("H3 FL2VA 连续原帧扩画" if opts.get("outpaint_model") == "h3"
+                           else "VR360 A 连续原帧扩画" if baseline
+                           else "含角色视频扩画与边缘融合" if context_stage else "自动舞台扩画与跟踪")
+            stage_command = [sys.executable, "-u", ROOT / script, work, key, size.eye_width, angle, rate]
+            if streamed:
+                pipe_command, _ = projection_command(packed_layers=True)
+                stage_command.append(pipe_command[-1])
+                stage_title = "VR360 A 扩画与流式 VR180 投影"
+            run_step(key, stage_title, stage_command, 3, frames, env)
+        if not streamed or stage_path.is_file():
+            set_stage(key, "准备投影和封装", projection_step)
+            cmd, title = projection_command()
+            run_step(key, title, cmd, projection_step, frames)
         if angle:
             vr180.add_projection_metadata(final)
         result = probe(final)
@@ -1045,6 +1063,11 @@ def transcode(key, s):
                 )
         finally:
             partial.unlink(missing_ok=True)
+    if s.get("stage_version") == VR360_A:
+        from vr360_resume import discard
+
+        with contextlib.suppress(OSError, ValueError):
+            discard(STATE, key)
 
 
 def claim_next_job():
@@ -1064,12 +1087,29 @@ def claim_next_job():
         return row
 
 
+def finish_stopped_job(c, row, status, stage, error=""):
+    now = time.time()
+    if row["cancel"] and row["restart_requested"]:
+        c.execute(
+            """UPDATE jobs SET status='queued',stage='',result='',error='',cancel=0,
+               restart_requested=0,created=?,updated=? WHERE id=?""",
+            (now, now, row["id"]),
+        )
+        return
+    if row["cancel"]:
+        status, error = "cancelled", ""
+    c.execute(
+        """UPDATE jobs SET status=?,stage=?,error=?,restart_requested=0,updated=? WHERE id=?""",
+        (status, stage, error, now, row["id"]),
+    )
+
+
 def worker():
     with FileLock(STATE / "worker.lock", timeout=0):
         with db() as c:
-            c.execute(
-                "UPDATE jobs SET status='interrupted',stage='上次运行中断' WHERE status='running'"
-            )
+            c.execute("BEGIN IMMEDIATE")
+            for row in c.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
+                finish_stopped_job(c, row, "interrupted", "上次运行中断")
         while True:
             row = claim_next_job()
             if not row:
@@ -1090,13 +1130,13 @@ def worker():
                         raise Cancelled()
                 else:
                     transcode(row["id"], spec)
-            except Exception as e:  # noqa: BLE001 -- record job failures and keep the worker available
-                status = "cancelled" if isinstance(e, Cancelled) else "failed"
+            except Exception as error:  # noqa: BLE001 -- record job failures and keep the worker available
+                status = "cancelled" if isinstance(error, Cancelled) else "failed"
                 with db() as c:
-                    c.execute(
-                        "UPDATE jobs SET status=?,error=?,updated=? WHERE id=?",
-                        (status, str(e), time.time(), row["id"]),
-                    )
+                    c.execute("BEGIN IMMEDIATE")
+                    current = c.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+                    if current["status"] == "running":
+                        finish_stopped_job(c, current, status, current["stage"], str(error))
 
 
 if __name__ == "__main__":

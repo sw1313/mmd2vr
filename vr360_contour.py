@@ -104,7 +104,7 @@ class ExteriorBand:
         plane[self.y, self.x] = np.clip(np.rint(corrected), 0, 1023 if ten_bit else 255)
 
 
-def render(plan):
+def render(plan, *, produce=None, correction=None, encoder=None):
     if plan["make_mask"]:
         subprocess.run(plan["make_mask"], check=True)
     eye = plan["eye"]
@@ -115,19 +115,32 @@ def render(plan):
     if not np.array_equal(left, right):
         raise ValueError("左右眼的投影轮廓不一致")
     chroma = left.reshape(eye // 2, 2, eye // 2, 2)
-    bands = (ExteriorBand(left, left, 1, plan["width"]),
-             ExteriorBand(chroma.all(axis=(1, 3)), chroma.any(axis=(1, 3)), 2, plan["width"]))
+    bands = None
+    if correction is None:
+        bands = (ExteriorBand(left, left, 1, plan["width"]),
+                 ExteriorBand(chroma.all(axis=(1, 3)), chroma.any(axis=(1, 3)), 2, plan["width"]))
     ten = plan["ten_bit"]
     dtype = np.dtype("<u2" if ten else "u1")
     size = eye * eye
     frame_bytes = 3 * size * dtype.itemsize
     with ExitStack() as stack:
+        # Register the writer first so both subprocesses are terminated before joining on failure.
+        producer = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if produce is not None else None
         # Kill before waiting if the other end fails during streaming.
-        project = stack.enter_context(subprocess.Popen(plan["project"], stdout=subprocess.PIPE))
+        project = stack.enter_context(subprocess.Popen(plan["project"], stdout=subprocess.PIPE,
+                                                      stdin=subprocess.PIPE if producer is not None else None))
         stack.callback(project.kill)
-        encode = stack.enter_context(subprocess.Popen(plan["encode"], stdin=subprocess.PIPE))
+        process = (subprocess.Popen(plan["encode"], stdin=subprocess.PIPE)
+                   if encoder is None else encoder(plan["encode"]))
+        encode = stack.enter_context(process)
         stack.callback(encode.kill)
-        eyes = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+        eyes = stack.enter_context(ThreadPoolExecutor(max_workers=2)) if correction is None else None
+
+        def feed():
+            with project.stdin as writer:
+                produce(writer)
+
+        fed = producer.submit(feed) if producer is not None else None
 
         def correct_eye(planes, eye_index):
             for channel, data in enumerate(planes):
@@ -138,10 +151,13 @@ def render(plan):
                 bands[bool(channel)].apply(view, plan["strength"], ten, channel == 0)
 
         def correct(frame):
-            planes = np.split(frame, (2 * size, 5 * size // 2))
-            tasks = [eyes.submit(correct_eye, planes, index) for index in (0, 1)]
-            for task in tasks:
-                task.result()
+            if correction is None:
+                planes = np.split(frame, (2 * size, 5 * size // 2))
+                tasks = [eyes.submit(correct_eye, planes, index) for index in (0, 1)]
+                for task in tasks:
+                    task.result()
+            else:
+                correction(frame)
             encode.stdin.write(memoryview(frame).cast("B"))
 
         # The next projection can fill the other buffer during correction and encoding.
@@ -164,6 +180,8 @@ def render(plan):
         for process in (project, encode):
             if process.wait():
                 raise subprocess.CalledProcessError(process.returncode, process.args)
+        if fed is not None:
+            fed.result()
 
 
 if __name__ == "__main__":

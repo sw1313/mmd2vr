@@ -3,6 +3,10 @@
 !Dockerfile.web
 !app.py
 !engine.py
+!run_services.py
+!iw3_external_depth.py
+!iw3_depth_pro.py
+!iw3_rgb_stream.py
 !vr180.py
 
 !background_analysis.py

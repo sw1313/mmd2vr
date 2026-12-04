@@ -1,5 +1,7 @@
 """Apply the selected exterior finish in panoramic coordinates, before projection."""
 
+import os
+
 import cv2 as cv
 import numpy as np
 from scipy.ndimage import distance_transform_edt, gaussian_filter1d
@@ -17,6 +19,21 @@ class ExteriorFinish:
                   if feather else geom.invalid.astype("uint8") * 255)
         self.alpha = alpha8.astype("f") / 255
         self.interior = (255 - alpha8).astype("f") / 255
+        self.projection_strip = None
+        self.projection_x = geom.sx
+        if (os.getenv("MMD_CROP_TEXTURE_FILTER", "1") == "1"
+                and options["texture_enabled"] and options["texture_mix"] and not options["palette_enabled"]):
+            reach = options["texture_radius"] * options["texture_passes"]
+            # Cubic remap reads four samples. Include rounding and both filter neighborhoods.
+            first = int(np.floor(geom.sx.min())) - 2 - reach
+            last = int(np.ceil(geom.sx.max())) + 3 + reach
+            left = first // 32 * 32
+            right = (last + 31) // 32 * 32
+            if 0 <= left < right <= geom.invalid.shape[1] and right - left < geom.invalid.shape[1]:
+                self.projection_strip = slice(left, right)
+                self.projection_x = geom.sx - left
+                self.projection_interior = np.ascontiguousarray(self.interior[:, self.projection_strip])
+                self.projection_alpha = np.ascontiguousarray(self.alpha[:, self.projection_strip])
         self.lut = None
         if options["palette_enabled"]:
             yy, xx = np.where((outside >= 5) & (outside <= 14))
@@ -78,27 +95,34 @@ class ExteriorFinish:
             curves.append(np.rint(np.clip(mapped, 0, 255)).astype(np.uint8))
         self.lut = np.stack(curves, axis=1).reshape(256, 1, 3)
 
+    def texture(self, image, interior, alpha, pad):
+        o = self.options
+        padded = cv.copyMakeBorder(image, 0, 0, pad, pad, cv.BORDER_WRAP) if pad else image
+        diameter = 2 * o["texture_radius"] + 1
+        filtered = cv.bilateralFilter(padded, diameter, o["texture_sigma1"], o["texture_space"])
+        if o["texture_passes"] == 2:
+            filtered = cv.bilateralFilter(filtered, diameter, o["texture_sigma2"], o["texture_space"])
+        if pad:
+            filtered = filtered[:, pad:-pad]
+        mix = o["texture_mix"]
+        mixed = cv.addWeighted(filtered, mix, image, 1 - mix, 0)
+        return cv.blendLinear(image, mixed, interior, alpha)
+
     def apply(self, image):
         o = self.options
         if o["texture_enabled"] and o["texture_mix"]:
-            radius = o["texture_radius"]
-            pad = max(12, 2 * radius)
-            padded = cv.copyMakeBorder(image, 0, 0, pad, pad, cv.BORDER_WRAP)
-            diameter = 2 * radius + 1
-            filtered = cv.bilateralFilter(
-                padded, diameter, o["texture_sigma1"], o["texture_space"]
-            )
-            if o["texture_passes"] == 2:
-                filtered = cv.bilateralFilter(
-                    filtered, diameter, o["texture_sigma2"], o["texture_space"]
-                )
-            mixed = cv.addWeighted(
-                filtered[:, pad:-pad], o["texture_mix"], image, 1 - o["texture_mix"], 0
-            )
-            image = cv.blendLinear(image, mixed, self.interior, self.alpha)
+            image = self.texture(image, self.interior, self.alpha, max(12, 2 * o["texture_radius"]))
         if self.lut is not None and o["palette_strength"]:
             graded = cv.cvtColor(
                 cv.LUT(cv.cvtColor(image, cv.COLOR_BGR2LAB), self.lut), cv.COLOR_LAB2BGR
             )
             image = cv.blendLinear(image, graded, self.interior, self.alpha)
         return image
+
+    def project(self, image):
+        if self.projection_strip is None:
+            filtered = self.apply(image)
+        else:
+            filtered = self.texture(image[:, self.projection_strip], self.projection_interior,
+                                    self.projection_alpha, pad=0)
+        return cv.remap(filtered, self.projection_x, self.geom.sy, cv.INTER_CUBIC, borderMode=cv.BORDER_WRAP)

@@ -8,9 +8,30 @@ from PIL import Image
 
 import engine
 import iw3_external_depth as depth
+from iw3_rgb_stream import cuda_rgb_input
 
 
 class ExternalDepthTests(unittest.TestCase):
+    def test_cuda_rgb_conversion_matches_pillow_for_all_byte_values(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is unavailable")
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        import numpy as np
+        from torchvision.transforms import functional as transforms
+
+        red = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        rgb = np.stack((red, red[::-1], red[:, ::-1]), axis=-1)
+        convert, gpu_transforms = cuda_rgb_input(transforms, torch.device("cuda"))
+        reference = transforms.to_tensor(Image.fromarray(rgb))
+        actual = gpu_transforms.to_tensor(convert(rgb))
+        self.assertTrue(actual.is_contiguous())
+        self.assertTrue(torch.equal(actual.cpu(), reference))
+        self.assertTrue(torch.equal(gpu_transforms.to_tensor(Image.fromarray(rgb)), reference))
+
     def setUp(self):
         tmp = self.enterContext(TemporaryDirectory())
         self.root = Path(tmp).resolve()
@@ -63,6 +84,19 @@ class ExternalDepthTests(unittest.TestCase):
             metadata["streams"][0]["pix_fmt"] = "yuv420p10le"
             with self.assertRaisesRegex(ValueError, "8 位 SDR"):
                 engine.prepare_job(self.source, model=depth.MODEL)
+
+    def test_streamed_rgb_uses_internal_frame_numbering(self):
+        rgb = self.root / "rgb"
+        rgb.mkdir()
+        package = depth.read_package(self.manifest, self.source)
+        with self.assertRaisesRegex(ValueError, "帧序"):
+            depth.write_import_manifest(self.root, package, rgb, package.rate, stream_rgb=True)
+        for index, previous in enumerate(package.frames):
+            previous.rename(self.depth_dir / f"{index:08d}.png")
+        numbered = depth.read_package(self.manifest, self.source)
+        saved = depth.write_import_manifest(self.root, numbered, rgb, numbered.rate, stream_rgb=True)
+        self.assertEqual(json.loads(saved.read_bytes())["rgb_dir"], str(rgb))
+        self.assertEqual(list(rgb.iterdir()), [])
 
     def test_rejects_wrong_source_and_non_gray_depth(self):
         package = depth.read_package(self.manifest, self.source)

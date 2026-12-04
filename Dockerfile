@@ -11,7 +11,7 @@ RUN mkdir -p /opt/ComfyUI && curl -fsSL --retry 3 https://codeload.github.com/Co
 RUN sed -e '/^comfyui-workflow-templates/d' -e '/^comfyui-embedded-docs/d' /opt/ComfyUI/requirements.txt > /tmp/stage-requirements.txt && pip install --no-cache-dir -r /tmp/stage-requirements.txt opencv-python-headless
 ENV MMD_COMFY=/opt/ComfyUI MMD_STAGE_WEIGHTS=/models/stage-weights
 RUN pip install --no-cache-dir onnxruntime-gpu==1.32.0 && pip install --no-cache-dir --no-deps segment-anything==1.0 gguf==0.19.0
-COPY stage_atlas.py engine.py iw3_external_depth.py vr180.py background_analysis.py stage_background.py stage_context.py stage_model.py stage_vr360.py vr360_*.py vr360_graph.json h3_graph.json ./
+COPY run_services.py app.py stage_atlas.py engine.py iw3_external_depth.py iw3_depth_pro.py iw3_rgb_stream.py vr180.py background_analysis.py stage_background.py stage_context.py stage_model.py stage_vr360.py vr360_*.py vr360_graph.json h3_graph.json ./
 COPY comfy_nodes ./comfy_nodes
 ENV MMD_INPUT=/input MMD_OUTPUT=/output MMD_STATE=/state NUNIF_HOME=/models MMD_NUNIF=/opt/nunif MMD_HOST=0.0.0.0
-CMD ["python","engine.py"]
+CMD ["python", "run_services.py"]
