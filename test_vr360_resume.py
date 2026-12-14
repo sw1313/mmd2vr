@@ -10,6 +10,23 @@ from vr360_resume import WindowCache, discard, job_directory, video_digest
 
 
 class WindowCheckpointTests(unittest.TestCase):
+    def test_camera_uses_the_actual_background_for_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            cache = WindowCache(tmp / "cache", {})
+            camera = tmp / "a-camera.npy"
+            camera.write_bytes(b"camera")
+            props = {"name": camera.name}
+            graph = {"lock": {"class_type": "VR360CameraLock", "inputs": props}}
+            plain = cache.signature(graph, tmp)
+            props["background"] = "a-bg.npz"
+            bg = tmp / props["background"]
+            bg.write_bytes(b"one")
+            first = cache.signature(graph, tmp)
+            self.assertNotEqual(plain, first)
+            bg.write_bytes(b"two")
+            self.assertNotEqual(first, cache.signature(graph, tmp))
+
     def test_committed_outputs_survive_consumption_and_reject_corruption(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

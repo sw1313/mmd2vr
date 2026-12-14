@@ -22,16 +22,16 @@ import engine
 from stage_background import ray_grid
 from stage_context import is_cut, projection
 import stage_model
+import vr360_sheet
 from vr360_guides import BackgroundExtension, choose
-from vr360_rim import SmoothRim
+from vr360_rim import OverlapToneRim, SmoothRim
 from vr360_order import has_late_reference, opening_order, reverse_guide
 from vr360_prompt import PromptError, durations, execute_prompt
 from vr360_options import DEFAULT_PROMPT, LTX25_ASSETS, LTX25_AUDIO_VAE, LTX_FRONT_WIDTH, ltx25_available, ltx25_path
 from vr360_options import LTX25_MODELS, LTX25_W4A8, LTX25_W4A8_CHECKPOINT
-from vr360_options import (
-    CUSTOM_ASSET_DIRS, LTX_DEFAULT_WINDOW_FRAMES, SYFE_UNION, custom_model_files,
-    gguf_loader_path, model_file_versions, optimization_default, syfe_union_path,
-)
+from vr360_options import LTX_DEFAULT_WINDOW_FRAMES, SYFE_UNION, optimization_default, syfe_union_path
+from vr360_options import DEFAULT_OUTPAINT_CHECKPOINT, STEP7000_OUTPAINT_CHECKPOINT, outpaint_adapters
+from vr360_options import CUSTOM_ASSET_DIRS, custom_model_files, gguf_loader_path, model_file_versions
 from vr360_resume import restore_window, store_window
 from vr360_finish import ExteriorFinish
 from vr360_union import UNION_MODEL, People, add_guide, load_depth, write_depth
@@ -54,6 +54,7 @@ def model_dirs():
 class Geometry:
     def __init__(self, width, height, angle, curve, keep):
         self.background_extension = None
+        self.backdrop = None
         self.size = (width, height)
         self.mx, self.my, self.outer = projection(width, height, angle, curve, keep)
         lon, lat = np.meshgrid(
@@ -207,6 +208,10 @@ def write_source_mask(path, geom, frames, options):
     np.save(path, np.broadcast_to(weights, (frames, *weights.shape)))
 
 
+def use_camera_lock(options):
+    return options.get("camera_lock", False) and options.get("camera_lock_strength", 1.) > 0
+
+
 def apply_inference_controls(graph, uid, options):
     source = graph["13"]
     masked = options.get("source_mask_enabled", False)
@@ -217,6 +222,15 @@ def apply_inference_controls(graph, uid, options):
     if masked:
         graph["source_weights"] = {"class_type": "VR360DepthMask", "inputs": {"name": uid + "-source.npy"}}
         source["inputs"]["attention_mask"] = ["source_weights", 0]
+    if use_camera_lock(options):
+        target, slot = ("depth_guide", "latent") if "depth_guide" in graph else ("15", "video_latent")
+        inputs = graph[target]["inputs"]
+        graph["camera_lock"] = {"class_type": "VR360CameraLock", "inputs": {
+            "latent": inputs[slot], "camera": ["11", 0], "vae": ["3", 0], "name": uid + "-camera.npy",
+            "strength": options["camera_lock_strength"], "threshold": options["camera_lock_threshold"],
+            "feather": options["camera_lock_feather"], "tiled": options["vae_tiled"], "tile": options["vae_tile"],
+        }}
+        inputs[slot] = ["camera_lock", 0]
     if not options.get("joint_audio", True):
         graph["20"]["inputs"]["latent_image"] = graph["15"]["inputs"]["video_latent"]
         graph["22"]["inputs"]["latent"] = ["20", 0]
@@ -261,6 +275,7 @@ def prepare_ltx25_conditioning(instance, tmp, prompt, *, profile, destination):
         print(f"LTX‑2.5 文本条件缓存准备失败，使用原编码流程：{error}", flush=True)
         return
     print("LTX25_CONDITIONING " + json.dumps({
+        "reused": False,
         "seconds": round(time.perf_counter() - began, 3),
         "bytes": size,
         "node_seconds": durations(measured),
@@ -268,16 +283,47 @@ def prepare_ltx25_conditioning(instance, tmp, prompt, *, profile, destination):
 
 
 def cache_w4a8_conditioning(tmp, directories, opts):
+    from vr360_conditioning import PromptCache
+
+    prompts = {CONDITIONING_FILE: opts["prompt"]}
+    rear = set(opts.get("_rear_shots", ()))
+    if set(opts.get("_sheet_refs", {})) - rear:
+        prompts["id.safetensors"] = vr360_sheet.reference_prompt(opts)
+    if rear:
+        prompts["rear.safetensors"] = vr360_sheet.reference_prompt(opts, True)
+    pending = []
+    for name, prompt in prompts.items():
+        destination = tmp / "embeddings" / name
+        shared = None
+        if optimization_default("reuse_conditioning") and directories.get("text_encoders"):
+            began = time.perf_counter()
+            graph = ltx25_text_graph(prompt)
+            try:
+                shared = PromptCache(engine.STATE / "prompt-cache", graph, directories, stage_model.COMFY)
+                if shared.restore(destination):
+                    print("LTX25_CONDITIONING " + json.dumps({
+                        "reused": True, "seconds": round(time.perf_counter() - began, 3),
+                        "bytes": destination.stat().st_size, "node_seconds": {},
+                    }), flush=True)
+                    continue
+            except OSError as error:
+                print(f"提示词缓存不可用，重新编码：{error}", flush=True)
+        pending.append((prompt, destination, shared))
+    if not pending:
+        return
     text_work = tmp / "encode-only"
     try:
         text_work.mkdir()
         with stage_model.server(text_work, model_dirs=directories, vr360=True,
                                 offload_streams=opts.get("offload_streams"),
                                 disable_pinned_memory=True) as text_server:
-            prepare_ltx25_conditioning(
-                text_server, text_work, opts["prompt"], profile=True,
-                destination=tmp / "embeddings" / CONDITIONING_FILE,
-            )
+            for prompt, destination, shared in pending:
+                prepare_ltx25_conditioning(text_server, text_work, prompt, profile=True, destination=destination)
+                if shared and destination.is_file():
+                    try:
+                        shared.store(destination)
+                    except OSError as error:
+                        print(f"未保存跨任务文本条件：{error}", flush=True)
     except (OSError, RuntimeError, requests.RequestException) as error:
         print(f"LTX‑2.5 文本条件预编码服务失败，使用原编码流程：{error}", flush=True)
 
@@ -330,7 +376,12 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
     graph["19"]["inputs"]["noise_seed"] = seed
     graph["24"]["inputs"]["filename_prefix"] = uid + "/image"
     if options and "steps" in options:
-        graph["2"]["inputs"]["strength_model"] = options["outpaint_weight"]
+        adapters = outpaint_adapters(options, checkpoint)
+        loader = graph["2"]["inputs"]
+        loader["lora_name"] = adapters[0][0]
+        loader["strength_model"] = options["outpaint_weight"]
+        if len(adapters) == 2 and options["outpaint_weight"]:
+            loader["secondary_lora_name"], loader["secondary_fraction"] = adapters[1]
         graph["13"]["inputs"]["strength"] = options["source_strength"]
         graph["16"]["inputs"]["cfg"] = options["cfg"]
         graph["18"]["inputs"]["sampler_name"] = options["sampler"]
@@ -356,17 +407,23 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
         add_guide(graph, uid, options)
     if options:
         apply_inference_controls(graph, uid, options)
+        if options.get("background_lock") and "camera_lock" in graph and (tmp / (uid + "-bg.npz")).is_file():
+            graph["camera_lock"]["inputs"]["background"] = uid + "-bg.npz"
+    handoff = uid + "-handoff.npy"
+    if "camera_lock" in graph and (tmp / handoff).is_file():
+        graph["camera_lock"]["inputs"]["handoff"] = handoff
+    active_id = vr360_sheet.attach(graph, options, uid)
     window_cache = options.get("_window_cache") if options else None
     signature, saved = restore_window(window_cache, graph, uid, frames, tmp)
     if saved is not None:
         return saved
     builtin = options and options.get("outpaint_model") in LTX25_MODELS and not options.get("custom_model")
     profile = builtin and os.getenv("MMD_LTX25_WINDOW_TIMING", "1") == "1"
-    cache = tmp / "embeddings" / CONDITIONING_FILE
+    cache = tmp / "embeddings" / (vr360_sheet.conditioning_name(options, uid) if active_id else CONDITIONING_FILE)
     cached = builtin and "clip" in graph and cache.is_file()
     if cached:
         text_nodes = {key: graph.pop(key) for key in ("clip", "7")}
-        graph["7"] = {"class_type": "ConditioningLoader", "inputs": {"conditioning_name": CONDITIONING_FILE}}
+        graph["7"] = {"class_type": "ConditioningLoader", "inputs": {"conditioning_name": cache.name}}
     try:
         item, measured = execute_prompt(instance, graph, requests, profile=profile)
     except PromptError as error:
@@ -392,6 +449,32 @@ def infer(instance, tmp, guide, uid, frames, fps, seed, checkpoint, options=None
     return files
 
 
+def configure_continuity(opts, edges, rate):
+    """Align the shared frames to complete LTX temporal tokens, within one shot only."""
+    requested = opts.get("window_overlap", 8)
+    if not (opts.get("rear_continuity") and use_camera_lock(opts) and requested >= 8):
+        return
+    overlap = 1 + 8 * (requested // 8)
+    limit = opts.get("window_frames", LTX_DEFAULT_WINDOW_FRAMES)
+    opening = opts.get("opening_window_frames", limit)
+    if overlap >= min(limit, opening):
+        return
+    fps = opts["generation_fps"]
+    for index in opts.get("_rear_shots", ()):
+        shot = int(index)
+        first, stop = edges[shot:shot + 2]
+        if math.ceil((stop - first) * fps / rate) <= opening:
+            continue
+        opts.setdefault("_carry_overlap", {})[first] = overlap
+        schedule = windows(first, stop, rate, fps, opts)
+        prev, _, ids = next(schedule)
+        for start, _, following in schedule:
+            if ids[-overlap:] != following[:overlap]:
+                raise ValueError("跨窗口原片帧编号不一致")
+            opts.setdefault("_carry_next", {})[f"shot-{shot}-{prev}"] = (start, overlap)
+            prev, ids = start, following
+
+
 def windows(first, stop, rate, fps, opts):
     total = math.ceil((stop - first) * fps / rate)
     start = 0
@@ -407,7 +490,7 @@ def windows(first, stop, rate, fps, opts):
         yield start, end, ids
         if end == total:
             return
-        start = end - opts.get("window_overlap", 8)
+        start = end - opts.get("_carry_overlap", {}).get(first, opts.get("window_overlap", 8))
 
 
 def source_frames(cap, ids):
@@ -485,14 +568,14 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
                     except Exception as error:
                         # An optional pose provider must not interrupt the established expand path.
                         portrait = None
-                        print(f"VR360 局部脸参考不可用，跳过：{error}", flush=True)
+                        print(f"VR360 人物参考不可用，跳过：{error}", flush=True)
                     else:
                         if guide:
                             guide.save(tmp / (uid + "-portrait.npz"))
                 if needs_background or (palette and start == 0):
                     (tmp / (uid + "-people.json")).write_text(json.dumps(boxes))
                 if model is not None:
-                    write_depth(tmp, uid, frames, boxes, fps, geom, model, opts, reverse=reverse)
+                    write_depth(tmp, uid, frames, boxes, fps, vr360_sheet.local(geom, shot), model, opts, reverse=reverse)
                 print(f"VR360 外围条件 {uid}", flush=True)
     if model is not None:
         import torch
@@ -504,6 +587,7 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     if opts.get("outpaint_model") == "h3":
         from vr360_h3 import generate
         return generate(instance, tmp, cap, geom, warp, shot, start, ids, opts)
+    geom = vr360_sheet.local(geom, shot)
     fps = opts["generation_fps"]
     uid = f"shot-{shot}-{start}"
     guide = tmp / (uid + ".mkv")
@@ -518,7 +602,7 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     portrait = None
     painted = 0
     if portrait_path.is_file():
-        from vr360_portrait import Guidance
+        from vr360_multi import Guidance
         portrait = Guidance.load(portrait_path)
         weights = source_weights(geom, opts)
         portrait_weights = np.broadcast_to(weights, (len(ids), *weights.shape)).copy()
@@ -530,6 +614,11 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
         boxes = json.loads((tmp / (uid + "-people.json")).read_text())
         if len(boxes) != len(ids):
             raise ValueError("背景延续的人物框与引导帧数不匹配")
+    handoff = tmp / (uid + "-handoff.npy")
+    following = opts.get("_carry_next", {}).get(uid)
+    backdrop = geom.backdrop if opts.get("background_lock") and not (following or handoff.is_file()) else None
+    capture_from = backdrop.capture_from(shot, start, len(ids)) if backdrop else len(ids)
+    guides = []
     with writer(guide, width, 640, fps, LOSSLESS) as enc:
         for i, (frame, target) in enumerate(zip(source_frames(cap,ids),ids,strict=True)):
             image = geom.guide(frame)
@@ -540,46 +629,113 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
                 geom.background_extension.apply(image, frame, nearby)
             if portrait:
                 painted += portrait.apply(image, geom, target, portrait_weights[i])
-            enc.write(image[:, left:left + width].tobytes())
+            canvas = image[:, left:left + width]
+            enc.write(canvas.tobytes())
+            if i >= capture_from:
+                guides.append(canvas.copy())
             source.append(geom.project(frame))
     if portrait:
         np.save(tmp / (uid + "-source.npy"), portrait_weights[::-1] if reverse else portrait_weights)
-        print(f"VR360 局部脸参考 {uid} · {painted} 帧", flush=True)
+        label = "多人独立参考" if isinstance(portrait, Guidance) else "局部脸参考"
+        print(f"VR360 {label} {uid} · {painted} 帧", flush=True)
     elif opts.get("source_mask_enabled"):
         write_source_mask(tmp / (uid + "-source.npy"), geom, len(ids), opts)
     if reverse:
         reverse_guide(guide, LOSSLESS)
-    files = infer(instance, tmp, guide, uid, len(ids), fps, opts["seed"] + (shot if opts.get("seed_per_shot",True) else 0), opts["outpaint_checkpoint"], opts)
+    camera_path = tmp / (uid + "-camera.npy")
+    background = tmp / (uid + "-bg.npz")
+    try:
+        if use_camera_lock(opts):
+            known = ~geom.invalid[:, left:left + width]
+            np.save(camera_path, known)
+            if backdrop:
+                backdrop.prepare(background, guides, known, reverse)
+        files = infer(instance, tmp, guide, uid, len(ids), fps, opts["seed"] + (shot if opts.get("seed_per_shot",True) else 0), opts["outpaint_checkpoint"], opts)
+    finally:
+        if use_camera_lock(opts):
+            camera_path.unlink(missing_ok=True)
+            background.unlink(missing_ok=True)
+            handoff.unlink(missing_ok=True)
     if opts.get("source_mask_enabled"):
         (tmp / (uid + "-source.npy")).unlink()
     guide.unlink()
     if opts.get("union_enabled") and opts.get("depth_enabled", True):
         (tmp / (uid + "-depth.mkv")).unlink()
         (tmp / (uid + "-mask.npy")).unlink()
-    return (files[::-1] if reverse else files), source
+    if reverse:
+        files = files[::-1]
+    if following:
+        nxt, count = following
+        tail = np.stack([cv.imread(str(f), cv.IMREAD_COLOR) for f in files[-count:]])
+        np.save(tmp / f"shot-{shot}-{nxt}-handoff.npy", tail)
+        print(f"VR360 背向衔接 {uid} → {nxt} · 原片帧 {ids[-count:]}", flush=True)
+    elif backdrop:
+        backdrop.remember(shot, start, guides, files)
+    return files, source
+
+
+def shot_backdrop(edges, rate, opts):
+    if not (opts.get("background_lock") and use_camera_lock(opts) and opts.get("window_overlap", 8)):
+        return None
+    following = {}
+    for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
+        previous = None
+        for start, _, _ in windows(first, stop, rate, opts["generation_fps"], opts):
+            if previous is not None:
+                following[shot, previous] = start
+            previous = start
+    if not following:
+        return None
+    detectors = Path(model_dirs()["loras"]).parent / "detectors"
+    for name in ("isnetis.onnx", "person.onnx"):
+        if not (detectors / name).is_file():
+            print(f"VR360 同镜头空景锁定跳过，缺少 {detectors / name}", flush=True)
+            return None
+    from vr360_backdrop import ShotBackdrop
+    return ShotBackdrop(detectors, opts.get("detector_cuda", True), following)
+
+
+# Partial unload leaves extra allocator segments. At 81 frames the 16 GiB
+# reference card had 657 MiB left with the encoder running.
+REUSE_WINDOW_FRAMES = 81
 
 
 def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts, *, barriers=None):
+    resident = opts.get("outpaint_model") == LTX25_W4A8 and not opts.get("custom_model")
+    staged = resident and optimization_default("late_handoff")
+    reuse = resident and opts.get("front_only") and optimization_default("partial_residency")
+
     # Keep exactly one inference in flight while the preceding window is composited.
-    def generate(shot, start, ids):
-        if barriers is None:
-            return generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
+    def generate(shot, start, ids, next_size):
         try:
-            barriers.before_generate(shot, start)
-            result = generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
+            if reuse:
+                marker = tmp / "mmd-keep-weights"
+                if 0 < next_size <= REUSE_WINDOW_FRAMES:
+                    marker.touch()
+                else:
+                    marker.unlink(missing_ok=True)
+            if barriers is None:
+                return generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
+            with barriers.handoff(shot, start, tmp if staged else None):
+                result = generate_window(instance, tmp, cap, geom, warps.get(shot), shot, start, ids, opts)
         except BaseException:
-            barriers.fail()
+            if barriers is not None:
+                barriers.fail()
             raise
         barriers.after_generate(shot, start)
         return result
 
+    schedule = ((shot, start, ids) for shot, (first, stop) in enumerate(zip(edges, edges[1:]))
+                for start, _, ids in windows(first, stop, rate, opts["generation_fps"], opts))
+    current = next(schedule, None)
     pending = None
-    for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
-        for start, _, ids in windows(first, stop, rate, opts["generation_fps"], opts):
-            ready = pending.result() if pending is not None else None
-            pending = pool.submit(generate, shot, start, ids)
-            if ready is not None:
-                yield ready
+    while current is not None:
+        following = next(schedule, None)
+        ready = pending.result() if pending is not None else None
+        pending = pool.submit(generate, *current, len(following[2]) if following else 0)
+        current = following
+        if ready is not None:
+            yield ready
     if pending is not None:
         yield pending.result()
 
@@ -587,11 +743,13 @@ def prefetch_windows(pool, instance, tmp, cap, geom, warps, edges, rate, opts, *
 def render_shot(
     instance, tmp, cap, out, geom, rim, warp, shot, first, stop, rate, opts, prepared=None, *, temporal=None
 ):
+    geom = vr360_sheet.local(geom, shot)
     fps = opts["generation_fps"]
     total = math.ceil((stop - first) * fps / rate)
     finish = ExteriorFinish(geom, opts) if opts.get("texture_enabled") or opts.get("palette_enabled") else None
     previous = {}
-    overlap = opts.get("window_overlap",8)
+    continuous = first in opts.get("_carry_overlap", {})
+    overlap = opts.get("_carry_overlap", {}).get(first, opts.get("window_overlap", 8))
     next_output = first
     verify_center = opts.get("outpaint_model") == "h3" and os.environ.get("MMD_H3_PROFILE") == "1"
     front_only = opts.get("front_only", False)
@@ -625,8 +783,11 @@ def render_shot(
                 image, geom.sx, geom.sy, cv.INTER_CUBIC, borderMode=cv.BORDER_WRAP
             )
             if k + start in previous:
-                alpha = (k + 1) / (overlap + 1)
-                bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
+                if continuous:
+                    bg = previous[k + start]
+                else:
+                    alpha = (k + 1) / (overlap + 1)
+                    bg = cv.addWeighted(previous[k + start], 1 - alpha, bg, alpha, 0)
             bgs.append(bg)
             file.unlink()
         previous = {
@@ -655,7 +816,7 @@ def render_shot(
             ref = geom.project(read(cap))
             bg[~geom.outer] = ref[~geom.outer]
             if rim:
-                bg = rim.adjust(bg, (fields[lo] * (1 - t) + fields[hi] * t) * opts.get("seam_strength",1.0))
+                bg = rim.adjust(bg, fields[lo] * (1 - t) + fields[hi] * t)
             if verify_center and not np.array_equal(bg[~geom.outer], ref[~geom.outer]):
                 raise RuntimeError(f"H3 原片中心在合成时发生变化：{index}")
             out.write(bg.tobytes())
@@ -671,6 +832,20 @@ def render_projection(plan, *, produce):
     render(json.loads(plan.read_bytes()), produce=produce)
 
 
+def resolve_outpaint_weights(opts, folders):
+    """Keep the previous single-adapter installation usable with the new preset."""
+    opts.setdefault("outpaint_checkpoint", DEFAULT_OUTPAINT_CHECKPOINT)
+    adapters = outpaint_adapters(opts)
+    if (adapters == ((DEFAULT_OUTPAINT_CHECKPOINT, 0.8), (STEP7000_OUTPAINT_CHECKPOINT, 0.2))
+            and not any((Path(folder) / STEP7000_OUTPAINT_CHECKPOINT).is_file()
+                        for folder in folders.splitlines())):
+        print("缺少 step7000 权重，本次仅使用 step9000。", flush=True)
+        opts["outpaint_mix_enabled"] = False
+        adapters = outpaint_adapters(opts)
+    description = " + ".join(f"{name} {share:.0%}" for name, share in adapters)
+    print(f"VR360 A 扩画权重 {description}", flush=True)
+
+
 def window_cache_weights(opts):
     if opts.get("outpaint_model") == "h3":
         from vr360_h3 import graph
@@ -684,12 +859,11 @@ def window_cache_weights(opts):
         return weights
 
     nodes = json.loads((engine.ROOT / "vr360_graph.json").read_text())
-    weights = [("loras", opts["outpaint_checkpoint"])]
+    weights = [("loras", name) for name, _ in outpaint_adapters(opts)]
     if opts.get("outpaint_model") in LTX25_MODELS:
         configure_ltx25(nodes, opts["prompt"], w4a8=opts["outpaint_model"] == LTX25_W4A8)
         weights.append(("text_encoders", nodes["clip"]["inputs"]["clip_name"]))
-    elif (opts.get("prompt", DEFAULT_PROMPT) == DEFAULT_PROMPT
-          and (Path(model_dirs()["embeddings"]) / nodes["7"]["inputs"]["conditioning_name"]).is_file()):
+    elif opts.get("prompt", DEFAULT_PROMPT) == DEFAULT_PROMPT:
         weights.append(("embeddings", nodes["7"]["inputs"]["conditioning_name"]))
     else:
         weights.extend(("text_encoders", name) for name in (
@@ -701,6 +875,8 @@ def window_cache_weights(opts):
         weights.append(("vae", nodes["4"]["inputs"]["vae_name"]))
     if opts.get("union_enabled"):
         weights.append(("loras", SYFE_UNION if opts.get("union_variant") == "syfe" else UNION_MODEL))
+    if opts.get("character_sheet") and (Path(model_dirs()["loras"]) / vr360_sheet.WEIGHT).is_file():
+        weights.append(("loras", vr360_sheet.WEIGHT))
     return weights
 
 
@@ -746,8 +922,8 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
             else:
                 gguf_nodes = home / "gguf_nodes"
                 print("LTX-2.5 Distilled Q4_K_M", flush=True)
-        checkpoint = opts.setdefault("outpaint_checkpoint", "360vroutpaint_v2_step07000.safetensors")
-        print(f"VR360 A 扩画权重 {checkpoint}", flush=True)
+        if not manifest:
+            resolve_outpaint_weights(opts, directories["loras"])
         if w4a8 and opts.get("union_enabled") and opts.get("union_variant", "official") == "official":
             print("官方 Union · 0.5× 参考分辨率", flush=True)
         if opts.get("front_only"):
@@ -783,6 +959,7 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
     geom = Geometry(
         *size, angle, spec.get("curvature", 0), spec.get("keep_center", False)
     )
+    geom.backdrop = shot_backdrop(edges, rate, opts)
     temporal = None
     if opts.get("rife_enabled") and ltx25:
         from vr360_rife import RifeExteriorTemporal
@@ -796,7 +973,15 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
         else {}
     )
     preserve_contrast = optimization_default("seam_preserve_contrast")
-    rim = SmoothRim(geom.outer, preserve_contrast=preserve_contrast) if opts["seam_luma"] else None
+    rim = None
+    if opts["seam_luma"]:
+        brightness = opts.get("seam_strength", 1.0)
+        if "seam_contrast" in opts:
+            if brightness or opts["seam_contrast"]:
+                rim = OverlapToneRim(geom.outer, brightness, opts["seam_contrast"], preserve_contrast)
+        else:
+            # Jobs already in the queue keep their saved correction.
+            rim = SmoothRim(geom.outer, preserve_contrast=preserve_contrast, strength=brightness)
     mono = work / "vr360-mono.mkv"
     observation_cache = None
     live = None
@@ -816,14 +1001,22 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
     with tempfile.TemporaryDirectory(dir=work) as temp:
         tmp = Path(temp)
         portrait = None
-        if (not h3 and opts.get("portrait_enabled") and opts.get("source_mask_enabled")
+        if not h3 and opts.get("character_sheet"):
+            vr360_sheet.prepare(tmp, engine.source(spec["rel"]), Path(model_dirs()["loras"]).parent,
+                                geom, edges, rate, spec, angle, warps)
+            configure_continuity(opts, edges, rate)
+        if (not h3 and (opts.get("portrait_enabled") or opts.get("multi_reference")) and opts.get("source_mask_enabled")
                 and opts.get("split_shots", True)):
-            from vr360_portrait import Planner
+            from vr360_multi import Planner
             model = Path(model_dirs()["loras"]).parent / "detectors/dwpose.onnx"
             if model.is_file():
-                portrait = Planner(model, engine.source(spec["rel"]), spec["start"], size, rate)
+                portrait = Planner(
+                    model, engine.source(spec["rel"]), spec["start"], size, rate,
+                    single_enabled=opts.get("portrait_enabled", False),
+                    multi_enabled=opts.get("multi_reference", False),
+                )
             else:
-                print("VR360 局部脸参考：未安装 detectors/dwpose.onnx，跳过", flush=True)
+                print("VR360 人物参考：未安装 detectors/dwpose.onnx，跳过", flush=True)
         if portrait:
             prepare_controls(path, tmp, geom, edges, rate, opts, warps, portrait)
         else:

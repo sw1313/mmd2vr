@@ -17,6 +17,8 @@ from vr360_contour import ScaleSamples
 from vr360_live_projection import parallel_window_limit
 from vr360_options import style_options
 from vr360_prompt import execute_prompt
+from vr360_conditioning import PromptCache
+from vr360_segment_encoder import WindowBarriers
 import vr360_stereo
 from vr360_stereo import MonoFrames
 from vr360_union import SYFE_UNION, UNION_MODEL
@@ -84,7 +86,7 @@ class SourceGuideTests(unittest.TestCase):
         for union in (False, True):
             graph = json.loads((Path(stage.__file__).parent / "vr360_graph.json").read_text())
             opts = style_options(dict(union_enabled=union, source_mask_enabled=True, source_attention=.8,
-                                      joint_audio=False, png_compression=1))
+                                      joint_audio=False, png_compression=1, camera_lock=False))
             if union:
                 stage.add_guide(graph, "shot", opts)
             stage.apply_inference_controls(graph, "shot", opts)
@@ -105,7 +107,106 @@ class SourceGuideTests(unittest.TestCase):
         self.assertEqual(graph, old)
 
 
+class TextCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directories = {"text_encoders": str(self.root)}
+        self.encoder = self.root / stage.LTX25_ASSETS["text_encoders"]
+        self.encoder.write_bytes(b"encoder")
+        self.source = self.root / "first"
+        self.source.write_bytes(b"encoded")
+        self.destination = self.root / "copy"
+
+    def cache(self, prompt="same"):
+        return PromptCache(self.root / "shared", stage.ltx25_text_graph(prompt), self.directories, self.root)
+
+    def test_only_reuse_identical_inputs_and_intact_payload(self):
+        cache = self.cache()
+        self.assertFalse(cache.restore(self.destination))
+        cache.store(self.source)
+        self.assertFalse(self.cache("other").restore(self.destination))
+        self.assertTrue(self.cache().restore(self.destination))
+        self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
+        self.encoder.write_bytes(b"new encoder")
+        self.assertFalse(self.cache().restore(self.destination))
+        cache.path.write_bytes(cache.path.read_bytes()[:-1])
+        self.destination.unlink()
+        self.assertFalse(cache.restore(self.destination))
+        self.assertFalse(self.destination.exists())
+
+    def test_atomic_replacement_and_external_embeddings(self):
+        self.cache().store(self.source)
+        other = self.cache("new")
+        other.store(self.source)
+        self.assertFalse(self.cache().restore(self.destination))
+        self.assertTrue(other.restore(self.destination))
+        self.assertEqual(len(list(other.path.parent.iterdir())), 1)
+        external = self.cache("use embedding:custom")
+        external.store(self.source)
+        self.assertFalse(external.restore(self.destination))
+        self.assertTrue(other.restore(self.destination))
+
+    def test_cache_hit_skips_server_and_disabled_runs_it(self):
+        root = self.root
+        (root / "embeddings").mkdir()
+        self.cache().store(self.source)
+        with patch.object(stage.engine, "STATE", root), patch.object(stage.stage_model, "COMFY", root), \
+             patch.object(stage.stage_model, "server", return_value=nullcontext(None)) as serve, \
+             patch.object(stage, "prepare_ltx25_conditioning") as encode, \
+             patch.dict(stage.os.environ, {"MMD_REUSE_CONDITIONING": "1"}):
+            (root / "shared").rename(root / "prompt-cache")
+            stage.cache_w4a8_conditioning(root, self.directories, {"prompt": "same"})
+            serve.assert_not_called()
+            output = root / "embeddings" / stage.CONDITIONING_FILE
+            self.assertEqual(output.read_bytes(), self.source.read_bytes())
+            output.unlink()
+            stage.os.environ["MMD_REUSE_CONDITIONING"] = "0"
+            stage.cache_w4a8_conditioning(root, self.directories, {"prompt": "same"})
+            encode.assert_called_once()
+
+
 class WindowSchedulingTests(unittest.TestCase):
+    def test_keep_only_for_a_short_following_window(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = {"generation_fps": 24, "opening_window_frames": 153,
+                   "outpaint_model": stage.LTX25_W4A8, "front_only": True}
+
+        def generate(*args):
+            return len(args[-2]), (root / "mmd-keep-weights").exists()
+
+        with (patch.object(stage, "generate_window", side_effect=generate), ThreadPoolExecutor(1) as pool,
+              patch.dict(stage.os.environ, {"MMD_PARTIAL_RESIDENCY": "1"})):
+            def run(edges):
+                return list(stage.prefetch_windows(pool, None, root, None, None, {},
+                                                   edges, 60, options))
+            self.assertEqual(run([0, 205, 545, 599]), [(89, False), (137, True), (25, False)])
+            self.assertEqual(run([0, 60, 260, 465]), [(25, True), (81, False), (89, False)])
+            stage.os.environ["MMD_PARTIAL_RESIDENCY"] = "0"
+            self.assertFalse(any(keep for _, keep in run([0, 205, 545, 599])))
+
+    def test_long_window_waits_for_encoder_only_at_sampling(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        layout = WindowBarriers([0, 60, 400], 60, {"generation_fps": 24}, 105, stage.windows)
+        gate = root / "mmd-encoder.pending"
+        with (patch.object(layout, "before_generate", side_effect=lambda *_: self.assertTrue(gate.exists())),
+              layout.handoff(1, 0, root)):
+            pass
+        self.assertFalse(gate.exists())
+        with layout.handoff(0, 0, root):
+            self.assertFalse(gate.exists())
+
+    def test_failed_guide_releases_waiter(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        layout = WindowBarriers([0, 60, 400], 60, {"generation_fps": 24}, 105, stage.windows)
+        def wait(*_):
+            with layout.condition:
+                self.assertTrue(layout.condition.wait_for(lambda: layout.failed, timeout=2))
+        with (patch.object(layout, "before_generate", side_effect=wait), self.assertRaises(ValueError),
+              layout.handoff(1, 0, root)):
+            raise ValueError("bad guide")
+        self.assertTrue(layout.failed)
+        self.assertFalse((root / "mmd-encoder.pending").exists())
+
     def test_prefetch_preserves_cut_and_overlap_order(self):
         edges = [0, 2, 506, 537]
         options = {"generation_fps": 24, "window_frames": 49, "window_overlap": 8}
@@ -162,6 +263,36 @@ class MonoFramesTests(unittest.TestCase):
 
 
 class StereoObservationCacheTests(unittest.TestCase):
+    def test_reject_ambiguous_patches_but_keep_unique_matches(self):
+        from vr360_observed import align_one, H, W, pad
+
+        rng = np.random.default_rng(8)
+        target = rng.integers(0, 256, (H, W, 3), dtype=np.uint8)
+        donor = np.roll(target, 16, axis=1)
+        region = np.s_[pad + 40:pad + 100, pad - 12:pad]
+
+        def patch_mask(**kwargs):
+            return align_one(target, [donor, donor], 0, [10, 20], **kwargs)[1][region]
+
+        self.assertTrue(patch_mask().all())
+        # Two equally plausible positions pass the five-column holdout.
+        donor[:, 64:91] = target[:, :27]
+        self.assertTrue(patch_mask(verify=False).all())
+        self.assertFalse(patch_mask().any())
+
+    def test_reject_unique_forward_match_that_points_back_elsewhere(self):
+        from vr360_observed import align_one, H, W, pad
+
+        rng = np.random.default_rng(9)
+        target = rng.integers(0, 256, (H, W, 3), dtype=np.uint8)
+        donor = np.roll(target, 16, axis=1)
+        target[:, 60:82] = target[:, 5:27]
+        target[:, 5:27] ^= np.uint8(7)
+        region = np.s_[pad + 40:pad + 100, pad - 12:pad]
+        args = (target, [donor, donor], 0, [10, 20])
+        self.assertTrue(align_one(*args, verify=False)[1][region].all())
+        self.assertFalse(align_one(*args)[1][region].any())
+
     def test_prefilling_preserves_eye_order_color_and_mask(self):
         shape = vr360_stereo._OBSERVATION_SHAPE
         color = np.zeros((*shape, 3), dtype=np.uint8)

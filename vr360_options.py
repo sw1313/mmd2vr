@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 
 DEFAULT_PROMPT = "360 degree equirectangular panorama, high quality, detailed video"
+DEFAULT_OUTPAINT_CHECKPOINT = "360vroutpaint_v2_step09000.safetensors"
+STEP7000_OUTPAINT_CHECKPOINT = "360vroutpaint_v2_step07000.safetensors"
 DEFAULT_VIEW_ZOOM = 1.0
 LTX_DEFAULT_MODE = "VR180 110°"
 LTX_DEFAULT_CURVATURE = 100
@@ -22,12 +24,16 @@ UNION_LABELS = {"official": "官方 Union · 0.5×", "syfe": "SyFe Union · 1.0�
 H3_PROMPT = "Forward view. Continue the same animated scene and motion. High quality, detailed video. Match the original 3D animation, surface materials, texture detail, lighting direction, and soft shadows. Preserve each visible character's proportions and the continuity of their movements."
 H3_NEGATIVE = 'extra limbs, missing limbs, fused limbs, disconnected arms or legs, duplicated bodies, malformed hands, extra fingers, flickering textures, blurry details, smeared surface textures, flat painted backdrops'
 CHECKPOINTS = [
-    "360vroutpaint_v2_step09000.safetensors",
-    "360vroutpaint_v2_step07000.safetensors",
+    DEFAULT_OUTPAINT_CHECKPOINT,
+    STEP7000_OUTPAINT_CHECKPOINT,
 ]
+OUTPAINT_MIX_FIELDS = ("outpaint_mix_enabled", "outpaint_checkpoint_secondary", "outpaint_mix_percent")
+CAMERA_FIELDS = ('camera_lock', 'camera_lock_strength', 'camera_lock_threshold', 'camera_lock_feather', 'background_lock')
+SEAM_FIELDS = (*CAMERA_FIELDS, "stereo_extension", "stereo_extent", "observed_verify")
 CHOICES = {
     "union_variant": tuple(UNION_LABELS),
     "outpaint_checkpoint": CHECKPOINTS,
+    "outpaint_checkpoint_secondary": CHECKPOINTS,
     "sampler": ["euler_ancestral", "euler", "heun"],
     "window_frames": [9, 17, 33, 49, 65, 89, 121],
     "opening_window_frames": [9, 17, 33, 49, 65, 89, 121, 153],
@@ -46,7 +52,7 @@ CONTROLS = {
     "union_weight": ("Union 模型权重", 1.0, 0, 1, 0.05),
     "depth_attention": ("深度引导强度", 1.0, 0, 1, 0.05),
     "texture_enabled": ("简化外围纹理（保留轮廓）", True, None, None, None),
-    "texture_mix": ("纹理简化混合强度", 0.90, 0, 1, 0.05),
+    "texture_mix": ("纹理简化混合强度", 0.45, 0, 1, 0.05),
     "texture_radius": ("双边滤波半径（像素）", 4, 1, 8, 1),
     "texture_sigma1": ("第一遍颜色差阈值（σ）", 32, 1, 100, 1),
     "texture_sigma2": ("第二遍颜色差阈值（σ）", 28, 1, 100, 1),
@@ -54,7 +60,10 @@ CONTROLS = {
     "finish_feather": ("纹理和配色的外侧过渡宽度（像素）", 12, 0, 64, 1),
     "palette_enabled": ("按同镜头原片背景调整外围配色", False, None, None, None),
     "palette_strength": ("原片配色强度", 0.85, 0, 1, 0.05),
-    "outpaint_checkpoint": ("VR360 扩画权重文件", CHECKPOINTS[0], None, None, None),
+    "outpaint_checkpoint": ("第一扩画 LoRA", DEFAULT_OUTPAINT_CHECKPOINT, None, None, None),
+    "outpaint_mix_enabled": ("混合两款扩画 LoRA", True, None, None, None),
+    "outpaint_checkpoint_secondary": ("第二扩画 LoRA", STEP7000_OUTPAINT_CHECKPOINT, None, None, None),
+    "outpaint_mix_percent": ("第二扩画 LoRA 占比（%）", 20, 0, 100, 1),
     "outpaint_weight": ("扩画 LoRA 权重", 1.0, 0, 1.5, 0.05),
     "source_strength": ("原片参考引导强度", 1.0, 0, 1, 0.05),
     "prompt": ("生成提示词", DEFAULT_PROMPT, None, None, None),
@@ -78,8 +87,11 @@ CONTROLS = {
     "depth_margin": ("深度引导距原片的留白（像素）", 12, 0, 64, 1),
     "depth_feather": ("深度引导外围过渡宽度（像素）", 40, 1, 128, 1),
     "texture_passes": ("纹理滤波遍数", 2, 1, 2, 1),
-    "seam_strength": ("接缝亮度校正强度", 1.0, 0, 1, 0.05),
+    "seam_strength": ("画外亮度校正强度（倍）", 1.0, 0, 1.5, 0.05),
+    "seam_contrast": ("画外对比度校正强度（倍）", 1.0, 0, 1.5, 0.05),
     "observed_strength": ("双眼原帧补边混合强度", 1.0, 0, 1, 0.05),
+    "background_lock": ("同镜头空景锁定（New SyFe）", False, None, None, None),
+    "observed_verify": ("自动拒绝错贴补片", True, None, None, None),
     "donor_radius": ("双眼补边前后搜索范围（60 fps 等效帧）", 65, 5, 120, 1),
     "donor_count": ("双眼补边候选帧数", 12, 3, 24, 1),
     "detail_strength": ("外围动漫细节强度", 1.0, 0, 1, 0.05),
@@ -91,6 +103,10 @@ CONTROLS = {
     "source_mask_inside": ("原片有效区域权重", 1.0, 0, 1, 0.05),
     "source_mask_outside": ("原片以外区域权重", 0.10, 0, 1, 0.05),
     "portrait_enabled": ("局部脸参考", True, None, None, None),
+    "multi_reference": ("多人独立跟踪与姿态参考", True, None, None, None),
+    "character_sheet": ("自动全身多视图参考（CharacterSheet）", False, None, None, None),
+    "rear_reference": ("自动背向参考", True, None, None, None),
+    "rear_continuity": ("背向镜头跨窗口连续参考", True, None, None, None),
     "source_attention": ("原片参考注意力强度", 1.0, 0, 1, 0.05),
     "detector_cuda": ("使用 GPU 检测人物", True, None, None, None),
     "offload_streams": ("模型权重传输流数", 2, None, None, None),
@@ -102,6 +118,12 @@ CONTROLS = {
     "guide_extension_margin": ("人物框外保护距离（原帧引导图像素）", 15, 0, 64, 1),
     "guide_extension_contrast": ("背景取色的局部亮度差上限", 45, 5, 100, 1),
     "guide_extension_blur": ("背景取色平滑半径（高斯 σ）", 3.0, 0.5, 8, 0.5),
+    "camera_lock": ("锁定原片坐标（D4）", True, None, None, None),
+    "camera_lock_strength": ("原片锁定强度", 1.0, 0.0, 1.0, 0.05),
+    "camera_lock_threshold": ("锁定起始覆盖率", 0.50, 0.1, 0.95, 0.05),
+    "camera_lock_feather": ("参考图柔化宽度（像素）", 44, 4, 128, 1),
+    "stereo_extension": ("逐眼延伸接缝视差", True, None, None, None),
+    "stereo_extent": ("画外视差延伸宽度（像素）", 56, 16, 96, 1),
     "front_only": ("只生成前半球", True, None, None, None),
 }
 
@@ -181,10 +203,21 @@ DELIVERY_OPTIMIZATIONS = {
         "用于开启二维接缝融合和外围动漫细节的 8 位 VR180。使用曲率或非 1.00× 倍率时直接把双眼和细节层送入编码。失败时使用中间文件。"),
     "guarded_projection": Optimization(
         "单卡按镜头并行", "MMD_VR180_GUARDED_PROJECTION", False,
-        "开启流式投影时，让部分合成与扩画重叠。窗口超出并行范围或并行封装失败时改用串行流式投影。"),
+        "开启流式投影后，让扩画与合成重叠。需要交接显存的长窗口会在采样前结束当前编码分段，采样完成后继续封装。"),
     "window_resume": Optimization(
         "保留扩画窗口用于续跑", "MMD_ENABLE_WINDOW_CACHE", True,
         "重试同一任务时复用已完成的扩画窗口，任务成功后清理。"),
+}
+SAMPLING_OPTIMIZATIONS = {
+    "reuse_conditioning": Optimization(
+        "跨任务复用提示词编码", "MMD_REUSE_CONDITIONING", True,
+        "仅保留最近一次文本条件。提示词或编码器变化时重新编码，关闭后只在当前任务内复用。"),
+    "late_handoff": Optimization(
+        "等待编码时准备长窗口", "MMD_LATE_HANDOFF", True,
+        "单卡按镜头并行时，提前做引导编码。显存允许时同时加载权重，仍等 NVENC 释放显存后再采样。"),
+    "partial_residency": Optimization(
+        "窗口间保留部分模型权重", "MMD_PARTIAL_RESIDENCY", True,
+        "前半球扩画的下一窗不超过 81 帧时，为编解码留出空间后复用部分权重。长窗前和最后一窗后卸载主模型。"),
 }
 LEGACY_OPTIMIZATION_CHOICES = ("seam_preserve_contrast", "stream_vr180_projection", "window_resume")
 # Keep the existing positional submit API order.
@@ -192,6 +225,7 @@ OPTIMIZATIONS = {
     **DEPTH_OPTIMIZATIONS,
     **DELIVERY_OPTIMIZATIONS,
     **EXTERIOR_OPTIMIZATIONS,
+    **SAMPLING_OPTIMIZATIONS,
 }
 
 
@@ -215,6 +249,8 @@ def optimization_overrides(values, *, depth_model, outpaint_model):
     if outpaint_model:
         applicable.update(EXTERIOR_OPTIMIZATIONS)
         applicable.update(DELIVERY_OPTIMIZATIONS)
+        if outpaint_model == LTX25_W4A8:
+            applicable.update(SAMPLING_OPTIMIZATIONS)
     unknown = values.keys() - OPTIMIZATIONS.keys()
     if unknown:
         raise ValueError(f"未知流程优化参数 {sorted(unknown)}")
@@ -301,11 +337,13 @@ def available_model_choices():
 
 
 LTX_ONLY = {
+    *CAMERA_FIELDS,
     "outpaint_checkpoint", "outpaint_weight", "prompt", "sampler", "steps", "cfg",
+    *OUTPAINT_MIX_FIELDS,
     "window_frames", "opening_window_frames", "generation_order", "window_overlap", "vae_tiled", "vae_tile", "source_strength",
     "source_attention", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
     "depth_attention", "depth_size", "depth_smoothing", "protect_actors", "depth_margin",
-    "depth_feather", "joint_audio", "portrait_enabled",
+    "depth_feather", "joint_audio", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
     "front_only",
 }
 
@@ -326,8 +364,11 @@ CUSTOM_FEATURES = {
     },
     "source_mask": {
         "source_mask_enabled": False, "source_mask_inside": 1.0, "source_mask_outside": 0.0,
-        "source_attention": 1.0, "portrait_enabled": False,
+        "source_attention": 1.0, "portrait_enabled": False, "multi_reference": False,
     },
+    "camera_lock": {"camera_lock": False, "camera_lock_strength": 0.0, "camera_lock_threshold": CONTROLS["camera_lock_threshold"][1],
+                    "camera_lock_feather": CONTROLS["camera_lock_feather"][1], "background_lock": False},
+    "character_sheet": {"character_sheet": False, "rear_reference": False, "rear_continuity": False},
     "vae_tiling": {"vae_tiled": False, "vae_tile": 512},
     "joint_audio": {"joint_audio": False},
     "front_only": {"front_only": False},
@@ -384,6 +425,8 @@ def unsupported_custom_settings(manifest):
     }
     if not features.intersection({"union", "background_extension", "palette"}):
         settings.update(detector_cuda=False, person_threshold=CONTROLS["person_threshold"][1])
+    if manifest["family"] != "h3":
+        settings["outpaint_mix_enabled"] = False
     return settings
 
 
@@ -446,10 +489,12 @@ def gguf_loader_path():
 BASE_FIELDS = ("match_stage", "seam_luma", "generation_fps", "seed", "observed_edges", "anime_detail")
 
 GROUPS = {
+    "原片坐标锁定": CAMERA_FIELDS,
     "扩画与采样": (
         "match_stage",
         "front_only",
         "outpaint_checkpoint",
+        *OUTPAINT_MIX_FIELDS,
         "outpaint_weight",
         "prompt",
         "generation_fps",
@@ -468,7 +513,7 @@ GROUPS = {
     ),
     "原片参考与掩码": (
         "source_strength", "source_attention", "source_mask_enabled",
-        "source_mask_inside", "source_mask_outside", "portrait_enabled",
+        "source_mask_inside", "source_mask_outside", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
     ),
     "生成前外围背景延续": (
         "guide_extension_enabled", "guide_extension_width", "guide_extension_margin",
@@ -503,12 +548,15 @@ GROUPS = {
     "接缝亮度与轮廓融合": (
         "seam_luma",
         "seam_strength",
+        "seam_contrast",
         "contour_enabled",
         "contour_strength",
         "contour_width",
     ),
     "双眼原帧补边": (
+        "stereo_extension", "stereo_extent",
         "observed_edges",
+        "observed_verify",
         "observed_strength",
         "donor_radius",
         "donor_count",
@@ -524,13 +572,23 @@ GROUPS = {
 }
 
 CONTROL_INFO = {
+    "camera_lock": "采样前单独编码原片，约束画内位置，帮助窗柱等轮廓跨过接缝。每个窗口多一次编码，画外细纹可能变软。",
+    "background_lock": "质量档默认开启，快速档关闭。配合 D4，在同镜头的后续窗口复用可信背景，给出框人物留出活动空间。切镜或匹配失败时跳过。",
+    "camera_lock_strength": "越高越贴近原片位置，降低可给模型更多调整空间。调至 0 会跳过额外编码。",
+    "camera_lock_threshold": "原片覆盖比例超过该值的采样格才逐渐锁定。调高可减少边界附近的约束。",
+    "camera_lock_feather": "仅对单独编码的参考图生效。越宽，向画外延续的颜色过渡到平滑背景越慢。",
+    "stereo_extension": "用左右眼各自的原片采样位置调整画外接缝，随距离逐渐减弱。保留双眼原片区域。",
+    "stereo_extent": "在每眼 640 像素宽的合成层上计算。过宽可能拉弯远处线条，过窄可能留下跳变。",
     "front_only": "使用 768×640 前向画布，覆盖前方 180° 并在左右各留 18° 余量。关闭时生成完整 360°，交付仍为双眼 VR180。",
     "guide_extension_enabled": "无匹配舞台时，在原片轮廓外延续平滑背景颜色，减轻扩画模型沿边界生成黑框的倾向。",
     "guide_extension_width": "在 1280×640 全景引导图上向外延伸的距离。颜色向远端逐渐淡出。",
     "guide_extension_margin": "在当前和相邻引导帧的人物检测框外额外留白，减少将头发或衣服颜色延伸到外围。",
     "guide_extension_contrast": "局部亮度差达到该值时跳过取色。调低会更严格地避开轮廓和纹理。",
     "guide_extension_blur": "从原帧边缘取色时的高斯平滑尺度。调大可减少延伸到外围的细碎纹理。",
-    "outpaint_checkpoint": "选择用于补全全景的 LoRA 训练检查点。step09000 和 step07000 会生成不同的外围。",
+    "outpaint_checkpoint": "用于补全全景的第一款 LoRA。开启混合时，第一款占比为 100% 减去第二款占比。",
+    "outpaint_mix_enabled": "在同一次 LTX 扩画采样中混合两款 LoRA。启用后下方的第二款权重和比例生效。",
+    "outpaint_checkpoint_secondary": "开启混合时使用。默认与第一款搭配为 step9000 80%、step7000 20%。",
+    "outpaint_mix_percent": "第二款 LoRA 占总权重的百分比。0 仅用第一款，100 仅用第二款。",
     "outpaint_weight": "调整扩画 LoRA 对基础模型的影响。调高会更偏向该检查点学到的全景构图。",
     "prompt": "描述希望生成的外围场景。修改文字可能改变布景和画风，自定义文字需加载文本编码器。",
     "sampler": "选择每一步更新画面的算法。更换算法后，即使种子相同，外围也可能改变。",
@@ -548,6 +606,10 @@ CONTROL_INFO = {
     "source_attention": "调节生成时对原帧引导的整体注意力，与有效区和外围的局部权重配合使用。",
     "source_mask_enabled": "按原片覆盖范围给视觉参考分配权重，可帮助外围延续原场景。最终合成仍会贴回原片中心。",
     "source_mask_inside": "开启参考掩码时生效。提高此值会保留更多对原片有效区域的参考，黑色物体也属于有效区。",
+    "character_sheet": "质量档默认开启，快速档关闭。自动切镜时检查开头 10 秒的单人出框镜头，从原片匹配脸和服饰。缺少权重或可靠参考时跳过。",
+    "rear_reference": "配合全身多视图参考，根据多帧肩胯朝向识别背影，并为同一镜头选择背面参考。背面素材不足时跳过。",
+    "rear_continuity": "配合背向参考与 D4，把前一窗口的画外内容传给同镜头下一窗口，减少重影和比例跳变。重叠不足 8 帧时跳过，默认 8 帧在命中时调整为 9 帧。",
+    "multi_reference": "多人出框时，按人跟踪服饰和关节，用同一窗口内的身体比例和姿态引导画外头肩与腿脚。匹配不清时跳过。需要自动切镜、原片参考掩码、人物检测、DWPose 和 ISNet。",
     "portrait_enabled": "单人镜头脸部出框时，自动从可靠的原片姿态和后续画面取样，只引导画外脸部。需要自动切分和原片参考掩码。多人、朝向不明或缺少 DWPose 时自动跳过。",
     "source_mask_outside": "开启参考掩码时生效。调低会弱化对原片外填充区域的参考，也会弱化该处已有的舞台参考。",
     "union_enabled": "加载 Union 控制 LoRA，使扩画可以使用外围深度条件。关闭后跳过这条引导。",
@@ -572,11 +634,13 @@ CONTROL_INFO = {
     "finish_feather": "在原片边缘外逐渐引入纹理简化和配色。增加宽度使这两种处理过渡得更缓。",
     "palette_enabled": "从同镜头原片背景取样，用其颜色校正生成的外围。开启后可能改变外围色调。",
     "palette_strength": "控制背景配色修正的幅度。0 保留生成色彩，较高值更接近原片背景样本。",
-    "seam_strength": "开启接缝亮度校正后，调整原片边缘外围的明暗补偿幅度。",
+    "seam_strength": "按可见重叠区匹配画外平均亮度。0 关闭此项，1 为自动估算量，1.5 为其 150%。",
+    "seam_contrast": "按重叠区的亮部和暗部匹配画外对比度。0 关闭此项，1 为自动估算量，1.5 为其 150%。",
     "contour_enabled": "在最终投影的原片轮廓外融合亮度和颜色，减轻竖边和拐角处的框感。",
     "contour_strength": "调节最终二维接缝融合的修正幅度。设为 0 时保留融合前的像素。",
     "contour_width": "最终输出上沿原片轮廓向外融合的距离。较宽的范围会影响更远的外围。",
     "observed_strength": "找到同镜头可对齐的原帧像素时，控制它们覆盖生成边缘的比例。",
+    "observed_verify": "启用邻帧补边时，跳过有多个相似位置或反向匹配不回原处的补片，减少局部色块闪烁。被跳过的区域保留扩画结果。",
     "donor_radius": "在当前帧前后多远寻找可用于补边的同镜头画面。实际搜索范围按原片帧率换算。",
     "donor_count": "同镜头补边时最多比较的候选帧数。增加候选可扩大选择，也需要更多匹配计算。",
     "detail_strength": "开启动漫细节增强后，调节外围细节层的混合强度。越高，细节处理越明显。",
@@ -600,8 +664,9 @@ LTX_DEFAULTS = {
     "view_zoom": DEFAULT_VIEW_ZOOM,
     "generation_fps": LTX_DEFAULT_FPS,
     **{name: CONTROLS[name][1] for name in (
-        "steps", "front_only", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
-        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled",
+        "outpaint_checkpoint", *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS, "steps", "front_only", "union_enabled", "union_variant", "union_weight",
+        "depth_enabled", "depth_strength",
+        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
     )},
 }
 
@@ -615,6 +680,21 @@ def rife_model_dir():
 def rife_available():
     path = rife_model_dir()
     return (path / "rife49.pth").is_file() and (path / "rife_arch.py").is_file()
+
+
+def outpaint_adapters(options, primary=None):
+    if primary is None:
+        primary = options.get("outpaint_checkpoint", DEFAULT_OUTPAINT_CHECKPOINT)
+    if not options.get("outpaint_mix_enabled"):
+        return ((primary, 1.0),)
+    secondary = options["outpaint_checkpoint_secondary"]
+    percent = options["outpaint_mix_percent"]
+    if primary == secondary or percent == 0:
+        return ((primary, 1.0),)
+    if percent == 100:
+        return ((secondary, 1.0),)
+    adapters = ((primary, (100 - percent) / 100), (secondary, percent / 100))
+    return tuple(sorted(adapters, key=lambda adapter: adapter[1], reverse=True))
 
 
 def style_options(values, manifest=None):
@@ -683,6 +763,9 @@ def style_options(values, manifest=None):
                 raise ValueError(f"{label}须为整数")
             value = type(default)(value)
         result[key] = value
+    if not result.get("outpaint_mix_enabled"):
+        for key in OUTPAINT_MIX_FIELDS:
+            result.pop(key, None)
     if (result.get("h3_overlap", 0) >= result.get("h3_window", 1)
             or result.get("window_overlap", 0) >= result.get("window_frames", 1)
             or (result.get("split_shots") and result.get("window_overlap", 0) >= result.get("opening_window_frames", 1))):

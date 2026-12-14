@@ -917,6 +917,8 @@ def transcode(key, s):
             label = "Depth Pro 2 Base" if use_base else "导入外部深度"
             stereo_title = f"{label}与双眼合成（立体强度 {strength:.1f}）"
         iw3_cmd = [sys.executable, ROOT / "iw3_rgb_stream.py", clip] if stream_rgb else [sys.executable, "-m", "iw3"]
+        if s.get("vr360", {}).get("stereo_extension"):
+            iw3_cmd = [sys.executable, ROOT / "vr360_disparity.py", work / "eye-flow.bin", clip if stream_rgb else "-"]
         cmd = [
             *iw3_cmd,
             "-i",

@@ -57,10 +57,22 @@ Docker 镜像提供已验证的 ComfyUI 环境。Windows 可以复用现有兼�
 
 | 相对路径 | 用途 |
 | --- | --- |
-| `loras/360vroutpaint_v2_step09000.safetensors` | 默认全景扩画。可另放 step07000 并在网页选择。 |
+| `loras/360vroutpaint_v2_step09000.safetensors` | 第一款扩画 LoRA，默认占 80%。 |
+| `loras/360vroutpaint_v2_step07000.safetensors` | 第二款扩画 LoRA，默认占 20%。旧安装仅有 step9000 时，内置默认组合会保留 step9000 单独生成并提示。 |
 | `loras/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors` | 官方 Union，供 LTX 快速档使用。 |
 | `detectors/person.onnx` | 人物检测。输入 `images` 为动态批次 RGB NCHW，640×640，范围 0–1。输出形状为 `[batch, 5, anchors]`，5 个通道为中心 xy、宽高、人物分数。 |
+| `detectors/isnetis.onnx` | 人物前景分割。需支持方形 RGB 0–1、NCHW 输入和单通道前景概率输出，供空景与人物参考使用。 |
+| `loras/Best_FaceID_CharacterSheet_v1.0_LoRA.safetensors` | 单人全身多视图参考的可选权重，见 [LTX Best-Face-ID 的 Character Sheet 说明](https://huggingface.co/Alissonerdx/LTX-Best-Face-ID)。 |
+
+### 人物和接缝参考
+
 - 局部脸参考使用 [DWPose ONNX](https://huggingface.co/yzd-v/DWPose/blob/main/dw-ll_ucoco_384.onnx)，放在 LTX 扩画权重目录的 `detectors/dwpose.onnx`。缺少权重时跳过脸部引导。
+
+- 多人独立参考使用上面的 person、DWPose、ISNet 三个 ONNX 模型，不依赖 CharacterSheet 权重。开启自动切镜和原片参考掩码。多人轨迹按窗口建立，在可用关节足够时才估算比例。多人交叉、严重遮挡、后续没有可见参考都可能导致跳过。用日志中的 `MULTI_TRACK` 核对每个角色的参考源帧，`MULTI_PLAN` 记录准备耗时。
+- 单人的「自动全身多视图参考」在内置 LTX 质量档默认开启，快速档关闭。检查片段开头 10 秒内符合条件的镜头，自动从原片选取可用脸部和服装视图。背向判断用于避开正脸误引导。只有符合条件的同镜头背向窗口才交接参考，需开启 D4，重叠至少 8 帧。实际使用见 `AUTO_ID_ACTIVE`。未安装对应权重时不执行此路径。
+- 「同镜头空景锁定（New SyFe）」是质量档的引导处理，继续使用 SyFe Union 权重。需要 D4、同镜头重叠和可信的背景位置，避免把出框肢体当成空景。只有一个窗口的镜头没有可交接的空景。
+- 双眼原片保护区保持原样。画外视差默认逐眼延伸 56 像素，亮度、对比度分开调整，外围纹理简化混合强度为 0.45。邻帧补边默认检查匹配可靠性。错贴补片、几何错位和生成的模糊是不同问题，见[同视角对照](experiment-multi-seam.md)。
+- 在内置 LTX 中可更换两款扩画 LoRA，滑块表示第二款占比。相同权重或端点比例只用一个适配器，混合使用单轮采样。自定义模型沿用清单中的 `outpaint_lora`。
 
 外围深度引导使用 iw3 缓存下的 `checkpoints/video_depth_anything_vits.pth`，并读取同一 hub 目录下的 Video Depth Anything iw3 代码。可先使用 iw3 的 Video Depth Anything Small 模型初始化其缓存。[全景扩画权重](https://huggingface.co/TheBurgstall/VR-360-Outpaint-LTX2.3-IC-LoRA) · [官方 Union](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control)
 
@@ -91,7 +103,7 @@ LTX‑2.5 Distilled Q4_K_M 和 LTX‑2.5 Distilled W4A8 各自提供快速档和
 
 W4A8 使用 ComfyUI 原生量化加载。提示词编码、VAE 和降噪分阶段占用显存，主模型在每个窗口采样时全驻显存，完成采样后释放空间供 VAE 解码。任务日志的 `MMD_DIT_VRAM` 行记录每步已驻权重和设备显存。所需显存随画布、窗口帧数、Union 设置和其他进程变化。
 
-内置 W4A8 每个任务默认只编码一次提示词。内置 Q4_K_M 可设置 `MMD_LTX25_CONDITIONING_CACHE=1` 启用同样的任务级缓存。后续窗口读取原样保存的条件，文件随任务临时目录清理。保存或读取出错时会恢复逐窗口文本编码。可用 `MMD_LTX25_RESERVE_VRAM` 覆盖内置 GGUF worker 的 3 GiB 显存预留。[ComfyUI 条件保存与读取](https://github.com/Comfy-Org/ComfyUI/blob/0072b8680dd2db0b6d68c06f718fa33bd92a728c/comfy_extras/nodes_cond.py#L573-L693) · [显存预留参数](https://docs.comfy.org/development/comfyui-server/startup-flags#vram-memory)
+内置 W4A8 会按普通、人物、背向等实际需要的文本分别预编码。跨任务缓存仅保留最近一次可复用的文本条件。提示词、编码器或相关实现变化时重新编码，缓存异常时走原编码流程。采样与显存调度中可分别控制跨任务复用、等待编码时准备长窗口、窗口间保留部分权重。后两项的实际生效条件见[群晖测试](experiment-multi-seam.md#群晖单卡调度)。内置 Q4_K_M 可设置 `MMD_LTX25_CONDITIONING_CACHE=1` 启用同样的任务级缓存。后续窗口读取原样保存的条件，文件随任务临时目录清理。保存或读取出错时会恢复逐窗口文本编码。可用 `MMD_LTX25_RESERVE_VRAM` 覆盖内置 GGUF worker 的 3 GiB 显存预留。[ComfyUI 条件保存与读取](https://github.com/Comfy-Org/ComfyUI/blob/0072b8680dd2db0b6d68c06f718fa33bd92a728c/comfy_extras/nodes_cond.py#L573-L693) · [显存预留参数](https://docs.comfy.org/development/comfyui-server/startup-flags#vram-memory)
 
 在主机内存紧张的环境中，可设置 `MMD_LTX25_DISABLE_PINNED_MEMORY=1`，让内置 LTX‑2.5 的 ComfyUI 关闭锁页内存。模型、采样和传输流数量仍按任务配置执行。
 
@@ -166,7 +178,9 @@ H3 使用同一个人物检测器路径 `vr360-a/detectors/person.onnx`。快速
 | 功能 | 可用于 |
 | --- | --- |
 | `union`、`source_mask`、`background_extension`、`palette` | LTX 与 H3 |
-| `vae_tiling`、`front_only`、`joint_audio` | LTX |
+| `vae_tiling`、`front_only`、`joint_audio`、`camera_lock`、`character_sheet` | LTX |
+
+自定义 LTX 的 `source_mask` 同时允许使用多人独立参考。`camera_lock` 允许使用 D4 与同镜头空景锁定，`character_sheet` 允许全身和背向参考。声明前请确认模型接受相应引导和附加权重。
 
 `settings` 固定指定的参数，例如 LTX 的 `steps`、`sampler`，或 H3 的 `h3_size`、`h3_steps`。固定参数通过配置文件修改，其他兼容参数继续用 WebUI。快速档和质量档按钮用于内置模型。
 

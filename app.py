@@ -20,10 +20,12 @@ import engine as e
 from vr360_options import LTX25_MODELS, LTX25_W4A8
 from vr360_options import H3_CHECKPOINTS, H3_FIELDS, H3_INFO, H3_PROMPT, H3_NEGATIVE, LTX_ONLY
 from vr360_options import CUSTOM_PREFIX, available_model_choices, custom_model, unsupported_custom_settings
-from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS, rife_available
+from vr360_options import BASE_FIELDS, CHOICES, CONTROLS, CONTROL_INFO, DEFAULT_OUTPAINT_CHECKPOINT, DEFAULT_PROMPT, GROUPS, SPEED_PRESETS, rife_available
 from vr360_options import DEFAULT_VIEW_ZOOM, LTX_DEFAULTS, UNION_LABELS, VIEW_ZOOM_RANGE, syfe_union_path
 from vr360_options import DEPTH_OPTIMIZATIONS, DELIVERY_OPTIMIZATIONS, EXTERIOR_OPTIMIZATIONS, OPTIMIZATIONS
+from vr360_options import SAMPLING_OPTIMIZATIONS
 from vr360_options import LEGACY_OPTIMIZATION_CHOICES
+from vr360_options import OUTPAINT_MIX_FIELDS, CAMERA_FIELDS, SEAM_FIELDS
 from vr360_options import optimization_default
 
 STATUS = {
@@ -316,7 +318,7 @@ def submit(
     union_weight=1.0,
     depth_attention=1.0,
     texture_enabled=True,
-    texture_mix=0.9,
+    texture_mix=CONTROLS["texture_mix"][1],
     texture_radius=4,
     texture_sigma1=32,
     texture_sigma2=28,
@@ -324,7 +326,7 @@ def submit(
     finish_feather=12,
     palette_enabled=False,
     palette_strength=0.85,
-    outpaint_checkpoint='360vroutpaint_v2_step09000.safetensors',
+    outpaint_checkpoint=DEFAULT_OUTPAINT_CHECKPOINT,
     outpaint_weight=1.0,
     source_strength=1.0,
     prompt=DEFAULT_PROMPT,
@@ -359,6 +361,10 @@ def submit(
     source_mask_inside=1.0,
     source_mask_outside=0.10,
     portrait_enabled=CONTROLS["portrait_enabled"][1],
+    multi_reference=CONTROLS["multi_reference"][1],
+    character_sheet=CONTROLS["character_sheet"][1],
+    rear_reference=CONTROLS["rear_reference"][1],
+    rear_continuity=CONTROLS["rear_continuity"][1],
     source_attention=1.0,
     detector_cuda=True,
     offload_streams=2,
@@ -389,6 +395,21 @@ def submit(
     crop_texture_filter=None,
     detail_channels_last=None,
     crop_foreground_projection=None,
+    seam_contrast=1.0,
+    outpaint_mix_enabled=CONTROLS["outpaint_mix_enabled"][1],
+    outpaint_checkpoint_secondary=CONTROLS["outpaint_checkpoint_secondary"][1],
+    outpaint_mix_percent=CONTROLS["outpaint_mix_percent"][1],
+    camera_lock=CONTROLS["camera_lock"][1],
+    camera_lock_strength=CONTROLS["camera_lock_strength"][1],
+    camera_lock_threshold=CONTROLS["camera_lock_threshold"][1],
+    camera_lock_feather=CONTROLS["camera_lock_feather"][1],
+    background_lock=CONTROLS["background_lock"][1],
+    stereo_extension=CONTROLS["stereo_extension"][1],
+    stereo_extent=CONTROLS["stereo_extent"][1],
+    observed_verify=CONTROLS["observed_verify"][1],
+    reuse_conditioning=None,
+    late_handoff=None,
+    partial_residency=None,
 ):
     values = locals()
     optimizations = {name: values[name] for name in OPTIMIZATIONS}
@@ -453,6 +474,10 @@ def submit(
             palette_enabled=palette_enabled,
             palette_strength=palette_strength,
             outpaint_checkpoint=outpaint_checkpoint,
+            outpaint_mix_enabled=outpaint_mix_enabled,
+            outpaint_checkpoint_secondary=outpaint_checkpoint_secondary,
+            outpaint_mix_percent=outpaint_mix_percent,
+            **{name: values[name] for name in SEAM_FIELDS},
             outpaint_weight=outpaint_weight,
             source_strength=source_strength,
             prompt=prompt,
@@ -478,6 +503,7 @@ def submit(
             depth_feather=depth_feather,
             texture_passes=texture_passes,
             seam_strength=seam_strength,
+            seam_contrast=seam_contrast,
             observed_strength=observed_strength,
             donor_radius=donor_radius,
             donor_count=donor_count,
@@ -490,6 +516,10 @@ def submit(
             source_mask_inside=source_mask_inside,
             source_mask_outside=source_mask_outside,
             portrait_enabled=portrait_enabled,
+            multi_reference=multi_reference,
+            character_sheet=character_sheet,
+            rear_reference=rear_reference,
+            rear_continuity=rear_continuity,
             source_attention=source_attention,
             detector_cuda=detector_cuda,
             offload_streams=offload_streams,
@@ -1000,6 +1030,8 @@ def generation_profile(level, selection):
         values.update(LTX_DEFAULTS)
         if level == "质量":
             values["union_variant"] = "syfe"
+            values["background_lock"] = True
+            values["character_sheet"] = True
     return selection, values
 
 
@@ -1008,7 +1040,10 @@ def profile_match(selection, settings):
         return None
     for level in ("快速", "质量"):
         model, target = generation_profile(level, selection)
-        if model == selection and all(settings.get(key) == value for key, value in target.items()):
+        # Seam controls are independent of the interpolation choice. Changing the
+        # lock or either eye's blend width must not silently turn off quality RIFE.
+        if model == selection and all(settings.get(key) == value for key, value in target.items()
+                                      if key not in SEAM_FIELDS and key not in ("multi_reference", "character_sheet", "rear_reference", "rear_continuity")):
             return level
     return None
 
@@ -1031,6 +1066,22 @@ def profile_header(selection, settings, match):
             summary = f"{quantization} · {summary}"
         if selection in LTX25_MODELS and match == "质量" and rife_available():
             summary += " · RIFE 画外插帧"
+        lock = settings.get("camera_lock_strength", 1) if settings.get("camera_lock") else 0
+        summary += f" · D4 锁定 {lock:.0%}" if lock else " · D4 关闭"
+        if lock and settings.get("background_lock") and settings.get("window_overlap", 8):
+            summary += " · 同镜头空景锁定"
+        if settings.get("multi_reference") and settings.get("split_shots", True) and settings.get("source_mask_enabled", True):
+            summary += " · 多人独立参考"
+        if settings.get("character_sheet"):
+            summary += " · 开头全身参考"
+            if settings.get("rear_reference") and settings.get("split_shots", True):
+                summary += " · 自动背向"
+                if lock and settings.get("rear_continuity") and settings.get("window_overlap", 8) >= 8:
+                    summary += " · 跨窗连续参考"
+    if settings.get("stereo_extension"):
+        summary += f" · 逐眼视差 {settings['stereo_extent']} px"
+    else:
+        summary += " · 视差延伸关闭"
     return f"""
         <div class="profile-heading">
             <div><h3>外围生成预设</h3><p>{escape(summary)}</p></div>
@@ -1058,6 +1109,10 @@ def profile_description(level, selection, has_syfe):
             label = "W4A8" if model == LTX25_W4A8 else "Q4_K_M"
             description = f"{label} · {description}"
         detail = f"{fps} fps · {settings['steps']} 步 · 前半球"
+        if settings["background_lock"]:
+            detail += " · 同镜头空景锁定"
+        if settings["character_sheet"]:
+            detail += " · 全身参考与背向跨窗衔接"
         if settings["union_variant"] == "syfe" and not has_syfe:
             detail = "需要安装 SyFe Union 权重"
         elif model in LTX25_MODELS and level == "质量" and rife_available():
@@ -1182,7 +1237,7 @@ def build():
             keep_folders = gr.Checkbox(
                 label="保留相对于输入根目录的文件夹结构",
                 value=True,
-                info="例如选择 [000MMD]，成片写入输出根目录下的 [000MMD]。",
+                info="例如选择 舞台，成片写入输出根目录下的同名子目录。",
             )
             files = gr.Dataframe(
                 headers=["视频路径（相对于当前目录）"],
@@ -1284,7 +1339,7 @@ def build():
                                                elem_id="generation-profile-reset")
             match_stage = gr.Checkbox(value=True, label="优先匹配已有空舞台", render=False,
                                       info="仅在机位跟踪稳定时使用舞台参考，其余镜头使用含人物的连续原帧。")
-            seam_luma = gr.Checkbox(value=True, label="校正外围接缝亮度", render=False)
+            seam_luma = gr.Checkbox(value=True, label="校正画外接缝亮度与对比度", render=False)
             observed_edges = gr.Checkbox(value=True, label="用同镜头双眼原帧补全边缘", render=False)
             anime_detail = gr.Checkbox(value=True, label="增强外围动漫细节", render=False)
             generation_fps = gr.Dropdown([12, 16, 24], value=LTX_DEFAULTS["generation_fps"],
@@ -1309,7 +1364,7 @@ def build():
                         settings, help_text, target = ((H3_FIELDS, H3_INFO, h3_controls)
                                                        if name in H3_FIELDS else (CONTROLS, CONTROL_INFO, style_controls))
                         label, default, low, high, step = settings[name]
-                        info = parameter_help(default, help_text[name])
+                        info = help_text[name] if name in ("background_lock", "character_sheet") else parameter_help(default, help_text[name])
                         if name == "union_variant":
                             component = gr.Dropdown(choices=union_choices, value=default, label=label,
                                                     info=parameter_help(UNION_LABELS[default], help_text[name]),
@@ -1330,6 +1385,7 @@ def build():
                 add_group("LTX-2 · 扩画与采样", [k for k in GROUPS["扩画与采样"] if k in LTX_ONLY], "ltx2")
                 add_group("LTX-2 · 原片引导与 Union 深度", [k for k in
                           (*GROUPS["原片参考与掩码"], *GROUPS["Union 外围深度"], "joint_audio") if k in LTX_ONLY], "ltx2")
+                add_group("LTX-2 · 原片坐标锁定（D4）", CAMERA_FIELDS, "ltx2")
                 for title, names in GROUPS.items():
                     shared = [k for k in names if k not in LTX_ONLY and k != "person_threshold"]
                     if title == "生成前外围背景延续":
@@ -1340,6 +1396,8 @@ def build():
                     optimization_fields(EXTERIOR_OPTIMIZATIONS, optimization_controls)
                 with gr.Accordion("投影与续跑", open=False):
                     optimization_fields(DELIVERY_OPTIMIZATIONS, optimization_controls)
+                with gr.Accordion("采样与显存调度", open=False, visible=False) as sampling_group:
+                    optimization_fields(SAMPLING_OPTIMIZATIONS, optimization_controls)
 
             preset_keys = [*LTX_DEFAULTS, "detail_fps", "detector_cuda", *H3_FIELDS]
             preset_fields = {
@@ -1376,13 +1434,14 @@ def build():
                     except (OSError, ValueError) as exc:
                         raise gr.Error(str(exc)) from exc
                     family = "h3" if manifest["family"] == "h3" else "ltx2"
-                    hidden.update(unsupported_custom_settings(manifest), manifest["settings"], ("outpaint_checkpoint",))
+                    hidden.update(unsupported_custom_settings(manifest), manifest["settings"], ("outpaint_checkpoint", *OUTPAINT_MIX_FIELDS))
                 return [
                     *(gr.update(visible=family == group_family and any(name not in hidden for name in names))
                       for group_family, names, _ in model_groups),
                     *(gr.update(visible=name not in hidden) for name in model_controls),
+                    gr.update(visible=selection == LTX25_W4A8),
                 ]
-            group_outputs = [*(group for _, _, group in model_groups), *model_controls.values()]
+            group_outputs = [*(group for _, _, group in model_groups), *model_controls.values(), sampling_group]
             backend.change(model_visibility, backend, group_outputs, api_name=False)
             state_inputs = [backend, *preset_controls]
             profile_outputs = [preset_note, quick_card, quality_card, quick, quality]
@@ -1488,7 +1547,7 @@ def build():
             (view_zoom, view_zoom.info),
             (auto_stage, "为 VR180 原片以外的区域生成连续背景，开启后显示扩画和接缝参数。"),
             (match_stage, match_stage.info),
-            (seam_luma, "根据原片边缘校正外围明暗，减轻原片与生成区域之间的亮度跳变。"),
+            (seam_luma, "比较生成画面与原片的可见重叠区，分别调节画外亮度和对比度。"),
             (observed_edges, "使用同镜头邻帧中可对齐的真实内容，补全左右眼各自的原片边缘。"),
             (anime_detail, "在生成的外围叠加动漫细节层，可调整细节强度和采样频率。"),
             (generation_fps, "每秒送入扩画模型的帧数。降低可节省推理时间，也可能改变布景和动作连续性。"),
@@ -1606,13 +1665,18 @@ def build():
                 fast_closeup,
                 *(base_controls[name] for name in BASE_FIELDS),
                 *(style_controls[name] for name in CONTROLS if name not in (
-                    "front_only", "union_variant", "opening_window_frames", "generation_order",
+                    "front_only", "union_variant", "opening_window_frames", "generation_order", "seam_contrast",
+                    *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS,
                 )),
                 backend, *(h3_controls[k] for k in H3_FIELDS), style_controls["front_only"], view_zoom,
                 style_controls["union_variant"],
                 style_controls["opening_window_frames"], style_controls["generation_order"],
                 external_depth,
-                *(optimization_controls[name] for name in OPTIMIZATIONS),
+                *(optimization_controls[name] for name in OPTIMIZATIONS if name not in SAMPLING_OPTIMIZATIONS),
+                style_controls["seam_contrast"],
+                *(style_controls[name] for name in OUTPAINT_MIX_FIELDS),
+                *(style_controls[name] for name in SEAM_FIELDS),
+                *(optimization_controls[name] for name in SAMPLING_OPTIMIZATIONS),
             ],
             [message, key],
             api_name="submit",

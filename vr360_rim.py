@@ -94,8 +94,9 @@ class Rim:
 
 
 class SmoothRim(Rim):
-    def __init__(self, outer, *, preserve_contrast=False):
+    def __init__(self, outer, *, preserve_contrast=False, strength=1.0):
         super().__init__(outer)
+        self.strength = strength
         self.preserve_contrast = preserve_contrast
         mask = (self.outer & (self.sd < 97)).astype("f")
 
@@ -117,6 +118,7 @@ class SmoothRim(Rim):
         return (smooth + (f - smooth) * (1 - 0.94 * t)).astype("f")
 
     def adjust(self, bg, gain):
+        gain = gain * self.strength
         lo = self.radius.astype("int32")
         hi = np.minimum(lo + 1, len(gain) - 1)
         frac = self.radius - lo
@@ -140,4 +142,54 @@ class SmoothRim(Rim):
             delta = _clip_luma_delta(delta, pix)
         result = bg.copy()
         result[self.y, self.x] = (pix.astype("int16") + delta[:, None]).astype("uint8")
+        return result
+
+
+class OverlapToneRim(Rim):
+    """Estimate a local luminance transform on corresponding unoccluded input pixels."""
+
+    def __init__(self, outer, brightness, contrast, preserve_contrast):
+        super().__init__(outer)
+        self.brightness = brightness
+        self.contrast = contrast
+        self.preserve_contrast = preserve_contrast
+        inside = (self.r >= -22) & (self.r <= -3)
+        self.fit_x = self.px[inside].copy()
+        self.fit_y = self.py[inside].copy()
+        n = self.fit_x.shape[1]
+        anchors = np.arange(0, n, 24)
+        self.windows = (anchors[:, None] + np.arange(-40, 41)) % n
+        self.anchors = anchors
+        self.arc = np.arange(n)
+        self.fade = .5 + .5 * np.cos(np.pi * np.clip((self.radius - 48) / 48, 0, 1))
+        self.luma = np.array([[.0722, .7152, .2126]], dtype=np.float32)
+
+    def field(self, bg, source):
+        def samples(image):
+            strip = cv.remap(image, self.fit_x, self.fit_y, cv.INTER_LINEAR)
+            return cv.transform(strip.astype(np.float32), self.luma)[:, self.windows]
+
+        pred, ref = samples(bg), samples(source)
+        src_mean = pred.mean(axis=(0, 2))
+        offset = (ref.mean(axis=(0, 2)) - src_mean) * self.brightness
+        gain_delta = np.zeros_like(src_mean)
+        if self.contrast:
+            def spread(pixels):
+                low, high = np.percentile(pixels, [8, 92], axis=(0, 2))
+                return high - low
+            src_range, ref_range = spread(pred), spread(ref)
+            gain = np.divide(ref_range, src_range, out=np.ones_like(src_range), where=src_range > 16)
+            gain_delta = (np.clip(gain, .65, 2.2) - 1) * self.contrast
+        # Pivot contrast at the predicted mean so the two controls remain independent.
+        return np.stack([np.interp(self.arc, self.anchors, values, period=len(self.arc))
+                         for values in (offset - src_mean * gain_delta, gain_delta)]).astype(np.float32)
+
+    def adjust(self, bg, field):
+        pixels = bg[self.y, self.x]
+        basis = cv.GaussianBlur(bg, (0, 0), 2)[self.y, self.x] if self.preserve_contrast else pixels
+        luma = basis @ self.luma[0]
+        delta = (field[0, self.angle] + field[1, self.angle] * luma) * self.fade
+        delta = _clip_luma_delta(np.rint(delta).astype(np.int16), pixels)
+        result = bg.copy()
+        result[self.y, self.x] = (pixels.astype(np.int16) + delta[:, None]).astype(np.uint8)
         return result

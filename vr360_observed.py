@@ -13,7 +13,8 @@ def orient(im, side):
 
 
 def align_one(
-    target, donors, target_index, donor_indices, gray_target=None, gray_donors=None
+    target, donors, target_index, donor_indices, gray_target=None, gray_donors=None,
+    *, verify=True,
 ):
     canvas = np.zeros((H + 2 * pad, W + 2 * pad, 3), np.uint8)
     valid = np.zeros(canvas.shape[:2], np.float32)
@@ -54,6 +55,19 @@ def align_one(
                 err = np.abs(test.astype("f") - src[v0 : v0 + n, :5]).mean()
                 if err > 9:
                     continue
+                if verify:
+                    # Ignore the same peak's immediate neighbourhood when comparing alternatives.
+                    scores[max(0, y - 4) : y + 5, max(0, x - 4) : x + 5] = -1
+                    if score - cv.minMaxLoc(scores)[1] < 0.015:
+                        continue
+                    # A real match should map back to the target crop (starts at column 5).
+                    backward = cv.matchTemplate(
+                        gray[lo:hi, :search_width], d[l : l + n, x : x + crop.shape[1]],
+                        cv.TM_CCOEFF_NORMED, result=scores,
+                    )
+                    _, _, _, (u, v) = cv.minMaxLoc(backward)
+                    if (u - 5) ** 2 + (lo + v - v0) ** 2 > 3 ** 2:
+                        continue
                 candidates.append((score - err * 0.008, j, l, dx))
             candidates.sort(reverse=True)
             if len(candidates) < 2:

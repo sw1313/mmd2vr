@@ -69,8 +69,13 @@ class WindowCache:
             cls, props = node["class_type"], node["inputs"]
             if cls == "LoadVideo":
                 inputs.append((key, video_digest(tmp / props["file"])))
-            elif cls == "VR360DepthMask":
+            elif cls == "LoadImage":
+                inputs.append((key, digest(tmp / props["image"])))
+            elif cls in ("VR360DepthMask", "VR360CameraLock"):
                 inputs.append((key, digest(tmp / props["name"])))
+                for field in ("background", "handoff"):
+                    if props.get(field):
+                        inputs.append((key, digest(tmp / props[field])))
         return hashlib.sha256(json_bytes([self.runtime, graph, inputs])).hexdigest()
 
     def restore(self, uid, signature, frames, tmp):

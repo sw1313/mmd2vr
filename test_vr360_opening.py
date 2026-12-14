@@ -49,12 +49,15 @@ class OpeningOrderTests(unittest.TestCase):
         opts.update(generation_fps=24, seed=726391)
         ids = [0, 1, 2]
         frames = [np.full((640, 1280, 3), value, dtype=np.uint8) for value in (23, 91, 168)]
-        geom = SimpleNamespace(guide=lambda frame: frame, project=lambda frame: int(frame[0, 0, 0]))
+        invalid = np.ones((640, 1280), dtype=bool)
+        invalid[120:520, 400:880] = False
+        geom = SimpleNamespace(guide=lambda frame: frame, project=lambda frame: int(frame[0, 0, 0]), invalid=invalid)
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             (tmp / "shot-0-0-reverse").touch()
 
             def infer(instance, temp, guide, uid, count, fps, seed, checkpoint, options):
+                np.testing.assert_array_equal(np.load(temp / (uid + "-camera.npy")), ~invalid[:, 256:1024])
                 with stage.capture(guide) as cap:
                     values = [int(stage.read(cap)[0, 0, 0]) for _ in range(count)]
                 self.assertEqual(values, [168, 91, 23])
@@ -65,4 +68,5 @@ class OpeningOrderTests(unittest.TestCase):
                 result, originals = stage.generate_window(None, tmp, None, geom, None, 0, 0, ids, opts)
                 sample.assert_called_once()
             self.assertEqual(result, originals)
+            self.assertFalse((tmp / "shot-0-0-camera.npy").exists())
             self.assertEqual(originals, [23, 91, 168])

@@ -5,6 +5,7 @@ from .iclora import (
     LTXICLoRALoaderModelOnly,
 )
 from .depth_mask import VR360DepthMask
+from .camera_lock import VR360CameraLock
 
 class VR360SaveFrames(SaveImage):
     @classmethod
@@ -25,6 +26,10 @@ NODE_CLASS_MAPPINGS = {
         LTXAddVideoICLoRAGuideAdvanced,
         LTXICLoRALoaderModelOnly,
         VR360DepthMask,
+        VR360CameraLock,
         VR360SaveFrames,
     )
 }
+
+from .sheet_overlap import CharacterSheet
+NODE_CLASS_MAPPINGS["MMDCharacterSheet"] = CharacterSheet

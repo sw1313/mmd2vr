@@ -40,6 +40,8 @@ class DirectorySubmissionTests(unittest.TestCase):
         )
         e.initialize()
 
+
+
     def test_public_depth_default_stays_metric_l_with_optional_model_installed(self):
         with patch("iw3_depth_pro.available", return_value=True):
             components = app.build().get_config_file()["components"]
@@ -87,6 +89,12 @@ class DirectorySubmissionTests(unittest.TestCase):
         self.assertIn("正在进行双眼边缘合成", html)
         self.assertNotIn("100/100", html)
         self.assertIsNone(app.stereo_output_progress(key, (folder / "stage.mkv").stat().st_mtime + 1, True))
+        log = e.set_stage(key, "双眼补边与细节合成", 4, 240)
+        with log.open("a", encoding="utf8") as f:
+            f.write("VR180 双眼合成 frame=120\n")
+        html = app.live_progress()[0]
+        self.assertIn("双眼补边与细节合成", html)
+        self.assertIn("120/240", html)
 
     def test_both_presets_use_gpu_and_allow_manual_cpu_selection(self):
         opts = {"mode": "VR180 110°", "auto_stage": True}
@@ -122,7 +130,11 @@ class DirectorySubmissionTests(unittest.TestCase):
                     self.assertNotIn("默认值", field["info"])
                     continue
                 prefix, _, description = field.get("info", "").partition("。")
-                self.assertTrue(prefix.startswith("默认值为 "))
+                if field["label"] in {app.CONTROLS[k][0] for k in ("background_lock", "character_sheet")}:
+                    # This checkbox has two preset defaults. A single “默认值为 关闭” would mislead quality users.
+                    self.assertEqual(prefix, "质量档默认开启，快速档关闭")
+                else:
+                    self.assertTrue(prefix.startswith("默认值为 "))
                 self.assertTrue(description.strip())
 
     def submit(self, target, **options):
@@ -227,24 +239,29 @@ class DirectorySubmissionTests(unittest.TestCase):
 
     def test_extended_controls_roundtrip_in_single_and_directory_submissions(self):
         import inspect
-        from vr360_options import BASE_FIELDS, CONTROLS, GROUPS, OPTIMIZATIONS
+        from vr360_options import BASE_FIELDS, CHECKPOINTS, CONTROLS, GROUPS, OPTIMIZATIONS, OUTPAINT_MIX_FIELDS, SEAM_FIELDS
 
         visible = [key for group in GROUPS.values() for key in group]
         self.assertCountEqual(visible, [*BASE_FIELDS, *CONTROLS])
         params = list(inspect.signature(app.submit).parameters)
         self.assertEqual(params[params.index("union_enabled"):],
                          [*(k for k in CONTROLS if k not in ("front_only", "union_variant",
-                                                            "opening_window_frames", "generation_order")), "outpaint_model",
+                                                            "opening_window_frames", "generation_order", "seam_contrast",
+                                                            *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS)), "outpaint_model",
                           *app.H3_FIELDS, "front_only", "view_zoom", "union_variant",
                           "opening_window_frames", "generation_order", "external_depth_path",
-                          *OPTIMIZATIONS])
+                          *(name for name in OPTIMIZATIONS if name not in app.SAMPLING_OPTIMIZATIONS),
+                          "seam_contrast", *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS, *app.SAMPLING_OPTIMIZATIONS])
         changes = dict(guide_extension_enabled=False, guide_extension_width=48, guide_extension_margin=20,
                        guide_extension_blur=4, guide_extension_contrast=50,
-                       seam_luma=False, seam_strength=.65, observed_edges=False, observed_strength=.3,
+                       seam_luma=False, seam_strength=1.35, seam_contrast=.65, observed_edges=False, observed_strength=.3,
                        anime_detail=False, detail_strength=.25, source_mask_enabled=True, source_mask_inside=.85, source_mask_outside=.15,
                        source_attention=.75, portrait_enabled=False, union_enabled=False, steps=6, generation_fps=16,
                        detector_cuda=True, iw3_batch=2, offload_streams=4, joint_audio=False, png_compression=0,
-                       front_only=False, opening_window_frames=89, generation_order="倒序")
+                       front_only=False, opening_window_frames=89, generation_order="倒序",
+                       outpaint_mix_enabled=True, outpaint_checkpoint_secondary=CHECKPOINTS[1], outpaint_mix_percent=35,
+                       camera_lock=False, camera_lock_strength=.8, camera_lock_threshold=.65, camera_lock_feather=32,
+                       stereo_extension=False, stereo_extent=42, observed_verify=False, texture_mix=.75)
         for item in ("集合/a.mp4", "其他"):
             _, key = self.submit(self.src / item, **changes)
             saved = json.loads(app.get_job(key)["spec"])["vr360"]
@@ -272,17 +289,51 @@ class DirectorySubmissionTests(unittest.TestCase):
         self.assertEqual(opts["window_frames"], 121)
         self.assertEqual((opts["opening_window_frames"], opts["generation_order"]), (153, "自动"))
 
+    def test_legacy_single_lora_and_mixed_installations(self):
+        from stage_vr360 import resolve_outpaint_weights
+        from vr360_options import LTX_DEFAULTS, outpaint_adapters, STEP7000_OUTPAINT_CHECKPOINT
+
+        opts = dict(LTX_DEFAULTS)
+        resolve_outpaint_weights(opts, str(self.src))
+        self.assertEqual(outpaint_adapters(opts), ((opts["outpaint_checkpoint"], 1.0),))
+        (self.src / STEP7000_OUTPAINT_CHECKPOINT).touch()
+        opts = dict(LTX_DEFAULTS)
+        resolve_outpaint_weights(opts, str(self.src))
+        self.assertEqual(outpaint_adapters(opts)[1], (STEP7000_OUTPAINT_CHECKPOINT, .2))
+
     def test_ltx_window_and_portrait_defaults_in_both_presets(self):
-        for model in ("ltx2", "ltx25"):
+        from vr360_options import OUTPAINT_MIX_FIELDS, outpaint_adapters
+
+        expected = (("360vroutpaint_v2_step09000.safetensors", 0.8),
+                    ("360vroutpaint_v2_step07000.safetensors", 0.2))
+        for model in ("ltx2", "ltx25", "ltx25_w4a8"):
             for name in ("快速", "质量"):
                 _, options = app.generation_profile(name, model)
+                self.assertEqual(outpaint_adapters(options), expected)
                 self.assertEqual(options["window_frames"], 121)
                 self.assertEqual((options["opening_window_frames"], options["generation_order"]), (153, "自动"))
                 self.assertIs(options["portrait_enabled"], True)
+                self.assertIs(options["multi_reference"], True)
+                self.assertEqual(app.profile_match(model, dict(options, multi_reference=False)), name)
         _, options = app.generation_profile("快速", "h3")
         self.assertNotIn("portrait_enabled", options)
+        self.assertNotIn("multi_reference", options)
         self.assertNotIn("generation_order", options)
         self.assertNotIn("opening_window_frames", options)
+        self.assertTrue(set(OUTPAINT_MIX_FIELDS).isdisjoint(options))
+
+        _, key = self.submit(self.src / "集合/a.mp4")
+        saved = json.loads(app.get_job(key)["spec"])["vr360"]
+        self.assertEqual(outpaint_adapters(saved), expected)
+        self.assertIs(saved["multi_reference"], True)
+        _, key = self.submit(self.src / "集合/a.mp4", multi_reference=False)
+        saved = json.loads(app.get_job(key)["spec"])["vr360"]
+        self.assertIs(saved["multi_reference"], False)
+        self.assertIs(saved["portrait_enabled"], True)
+        _, key = self.submit(self.src / "集合/a.mp4", outpaint_mix_enabled=False)
+        saved = json.loads(app.get_job(key)["spec"])["vr360"]
+        self.assertEqual(outpaint_adapters(saved), ((expected[0][0], 1.0),))
+        self.assertTrue(set(OUTPAINT_MIX_FIELDS).isdisjoint(saved))
 
 
     def test_ltx_quality_preset_persists_syfe_and_fast_reuses_official_defaults(self):
@@ -292,16 +343,27 @@ class DirectorySubmissionTests(unittest.TestCase):
                 fast_model, fast = app.generation_profile("快速", model)
                 quality_model, quality = app.generation_profile("质量", model)
                 self.assertEqual((fast_model, quality_model), (model, model))
-                self.assertEqual(fast, dict(quality, union_variant="official"))
+                self.assertTrue(quality["background_lock"])
+                self.assertTrue(quality["character_sheet"])
+                self.assertEqual(fast, dict(quality, union_variant="official", background_lock=False, character_sheet=False))
+                for preset, settings in (("快速", fast), ("质量", quality)):
+                    self.assertTrue(settings["camera_lock"] and settings["stereo_extension"] and settings["observed_verify"])
+                    custom = dict(settings, camera_lock=False, stereo_extent=42,
+                                  background_lock=not settings["background_lock"])
+                    self.assertEqual(app.profile_match(model, custom), preset)
+                    self.assertIn("D4 关闭", app.profile_header(model, custom, preset))
                 a, default_spec = e.prepare_job("其他/b.mov", mode=fast["mode"], auto_stage=True,
                                                 outpaint_model=model)
                 b, fast_spec = e.prepare_job("其他/b.mov", mode=fast["mode"], auto_stage=True,
                                              outpaint_model=model, union_variant=fast["union_variant"])
                 self.assertEqual((a, default_spec), (b, fast_spec))
                 _, key = self.submit(self.src / "集合/a.mp4", outpaint_model=model,
-                                     union_variant=quality["union_variant"])
+                                     union_variant=quality["union_variant"], background_lock=quality["background_lock"],
+                                     character_sheet=quality["character_sheet"])
                 opts = json.loads(app.get_job(key)["spec"])["vr360"]
                 self.assertEqual(opts["union_variant"], "syfe")
+                self.assertTrue(opts["background_lock"])
+                self.assertTrue(opts["character_sheet"])
         with patch("vr360_options.syfe_union_path", return_value=None):
             with self.assertRaisesRegex(ValueError, "缺少 SyFe"):
                 e.prepare_job("其他/b.mov", mode="VR180 110°", auto_stage=True, union_variant="syfe")
@@ -399,6 +461,8 @@ class DirectorySubmissionTests(unittest.TestCase):
             self.assertIn(f"Example {family}", app.mode_label(spec))
             self.assertEqual(opts[steps], 12)
             self.assertEqual(opts["custom_model"]["assets"], assets)
+            for name in ("multi_reference", "camera_lock", "background_lock", "outpaint_mix_enabled", "character_sheet"):
+                self.assertFalse(opts.get(name), name)
             for field in ("source_mask_enabled", "guide_extension_enabled", "palette_enabled", "detector_cuda"):
                 self.assertFalse(opts[field])
             if family == "h3":
@@ -532,8 +596,14 @@ class DirectorySubmissionTests(unittest.TestCase):
 
         blocks = app.build()
         submit = next(fn for fn in blocks.fns.values() if fn.api_name == "submit")
-        fields = submit.inputs[-len(OPTIMIZATIONS):]
+        names = list(submit.fn.__code__.co_varnames[:submit.fn.__code__.co_argcount])
+        self.assertEqual(submit.inputs[names.index("texture_mix")].value, .45)
+        fields = [submit.inputs[names.index(name)] for name in OPTIMIZATIONS]
         self.assertEqual([field.label for field in fields], [opt.label for opt in OPTIMIZATIONS.values()])
+        for name in app.SEAM_FIELDS:
+            control = submit.inputs[names.index(name)]
+            self.assertEqual((control.label, control.value), app.CONTROLS[name][:2])
+            self.assertIn(app.CONTROL_INFO[name], control.info)
         defaults = {name: field.value for name, field in zip(OPTIMIZATIONS, fields)}
         self.assertEqual(defaults, {name: optimization_default(name) for name in OPTIMIZATIONS})
         self.assertTrue(all(isinstance(field, gr.Checkbox)

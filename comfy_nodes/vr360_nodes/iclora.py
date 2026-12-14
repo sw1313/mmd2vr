@@ -1,4 +1,3 @@
-# Adapted for MMD2VR from Lightricks/ComfyUI-LTXVideo. See LICENSE-LTX.
 import logging
 
 import comfy
@@ -792,6 +791,8 @@ class LTXICLoRALoaderModelOnly(io.ComfyNode):
                     max=100.0,
                     step=0.01,
                 ),
+                io.Combo.Input("secondary_lora_name", options=folder_paths.get_filename_list("loras"), optional=True),
+                io.Float.Input("secondary_fraction", default=0.0, min=0.0, max=1.0, step=0.01, optional=True),
             ],
             outputs=[
                 io.Model.Output("model"),
@@ -800,7 +801,8 @@ class LTXICLoRALoaderModelOnly(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, lora_name, strength_model) -> io.NodeOutput:
+    def execute(cls, model, lora_name, strength_model,
+                secondary_lora_name=None, secondary_fraction=0.0) -> io.NodeOutput:
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
 
         # Load lora and extract metadata
@@ -821,10 +823,28 @@ class LTXICLoRALoaderModelOnly(io.ComfyNode):
         if strength_model == 0:
             return io.NodeOutput(model, latent_downscale_factor)
 
-        model_lora, _ = comfy.sd.load_lora_for_models(
-            model, None, lora, strength_model, 0
+        use_secondary = (
+            secondary_lora_name and secondary_fraction and secondary_lora_name != lora_name
         )
-        return io.NodeOutput(model_lora, latent_downscale_factor)
+        if not use_secondary:
+            patched, _ = comfy.sd.load_lora_for_models(model, None, lora, strength_model, 0)
+            return io.NodeOutput(patched, latent_downscale_factor)
+
+        secondary_path = folder_paths.get_full_path_or_raise("loras", secondary_lora_name)
+        secondary, secondary_meta = comfy.utils.load_torch_file(
+            secondary_path, safe_load=True, return_metadata=True
+        )
+        if float((secondary_meta or {}).get("reference_downscale_factor", 1.0)) != latent_downscale_factor:
+            raise ValueError("扩画 LoRA 的参考缩放比例必须一致")
+        # Register two weighted patches on the same model. Keep the original
+        # mapped tensors and apply their deltas per layer, avoiding a full merge in RAM.
+        patched, _ = comfy.sd.load_lora_for_models(
+            model, None, lora, strength_model * (1.0 - secondary_fraction), 0
+        )
+        patched, _ = comfy.sd.load_lora_for_models(
+            patched, None, secondary, strength_model * secondary_fraction, 0
+        )
+        return io.NodeOutput(patched, latent_downscale_factor)
 
 
 def _patchify_audio_latent(latent):

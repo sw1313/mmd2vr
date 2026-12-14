@@ -2,7 +2,9 @@
 
 早期模型、画质失败、几何校准和提速取舍见[历史实验档案](experiment-history.md)。
 
-最新的单卡并行、窗口中断恢复和跨模型兼容性见[流式投影与续跑实测](experiment-projection-resume.md)。
+[12 月 14 日的多人独立参考、接缝修正、训练取舍和群晖调度实测](experiment-multi-seam.md)。下文保留之前的测试条件。
+
+单卡并行、窗口中断恢复和跨模型兼容性见[流式投影与续跑实测](experiment-projection-resume.md)。
 
 除群晖专节外，这里的对照使用一台 RTX 5070 Ti 16 GB 的 Windows 机器。每个对照使用相同源片窗口、种子、输出视角和合成设置。在最终双眼 VR180 MP4 上检查平视、上仰和侧向视口，同时观察接缝前后的连续帧。输出用 FFprobe 检查时长、帧率、音轨、左右眼与球面标记，并通过 FFmpeg 完整解码。
 

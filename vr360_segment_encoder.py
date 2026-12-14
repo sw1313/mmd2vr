@@ -1,7 +1,8 @@
 """Close the live NVENC session before a diffusion window needs its memory."""
 
 from bisect import bisect_right
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -9,6 +10,14 @@ from subprocess import PIPE, check_output
 from tempfile import TemporaryDirectory
 from threading import Condition
 from time import perf_counter
+
+
+def handoff_frame(first, start, rate, opts):
+    # render_shot emits up to this window's start before it needs its result.
+    available = first + round(start * rate / opts["generation_fps"])
+    # Within a shot, projection needs the next detail keyframe and a small pipe lead.
+    stride = round(rate / opts.get("detail_fps", 10)) if start and opts.get("anime_detail") else 0
+    return max(0, available - max(8, stride + 4))
 
 
 class WindowBarriers:
@@ -20,10 +29,7 @@ class WindowBarriers:
             for start, _, ids in windows(first, stop, rate, fps, opts):
                 if len(ids) <= limit:
                     continue
-                if start:
-                    raise ValueError("The long-window guard only switches encoders before a shot starts")
-                # Leave enough queued frames for the projection's look-ahead to deliver the cut.
-                self.wait_for[shot, start] = max(0, first - 8)
+                self.wait_for[shot, start] = handoff_frame(first, start, rate, opts)
         self.stops = sorted((set(self.wait_for.values()) - {0}) | {self.frames})
         self.pending = set(self.wait_for.values())
         self.condition = Condition()
@@ -33,6 +39,36 @@ class WindowBarriers:
         self.abort_requested = False
         self.waits = []
         self.releases = []
+
+    @contextmanager
+    def handoff(self, shot, start, work):
+        """Overlap the next guide's VAE with NVENC, never the long denoise."""
+        if work is None or not self.wait_for.get((shot, start)):
+            self.before_generate(shot, start)
+            yield
+            return
+
+        # Only one prompt can be in flight in this private ComfyUI workspace.
+        gate = work / "mmd-encoder.pending"
+        gate.touch()
+
+        def release():
+            try:
+                self.before_generate(shot, start)
+            except BaseException:
+                self.fail()
+                raise
+            finally:
+                gate.unlink(missing_ok=True)
+
+        with ThreadPoolExecutor(1) as wait:
+            ready = wait.submit(release)
+            try:
+                yield
+            except BaseException:
+                self.fail()
+                raise
+            ready.result()
 
     def before_generate(self, shot, start):
         boundary = self.wait_for.get((shot, start))

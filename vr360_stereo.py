@@ -81,7 +81,7 @@ def detail_frames(cap, first, stop, rate, net, gate, grid, detail_fps=10, *, fra
         prev, last_gray, last = now, gray, index
 
 
-def observations(pool, cap, first, stop, radius, count, source_size):
+def observations(pool, cap, first, stop, radius, count, source_size, *, verify=True):
     from stage_vr360 import read
 
     donors = {}
@@ -106,7 +106,8 @@ def observations(pool, cap, first, stop, radius, count, source_size):
         # Each future owns references to its donors until both eyes are matched.
         pending.append((sources.pop(index, None), [
             pool.submit(align_one, target[eye], [donors[k][0][eye] for k in ids],
-                        index, ids, gray_target[eye], [donors[k][1][eye] for k in ids])
+                        index, ids, gray_target[eye], [donors[k][1][eye] for k in ids],
+                        verify=verify)
             for eye in range(2)
         ]))
         if len(pending) >= 2:
@@ -130,7 +131,8 @@ def precompute_observations(path, stream, edges, rate, opts, stopped=None):
     packed = np.empty((*_OBSERVATION_SHAPE, 4), dtype=np.uint8)
     with capture(path) as cap, ThreadPoolExecutor(max_workers=2) as pool:
         for first, stop in zip(edges, edges[1:]):
-            for _, pair in observations(pool, cap, first, stop, radius, count, None):
+            for _, pair in observations(pool, cap, first, stop, radius, count, None,
+                                        verify=opts.get("observed_verify", True)):
                 if stopped is not None and stopped.is_set():
                     return None
                 for patch, mask in pair:
@@ -266,6 +268,11 @@ def finish(work, mono, geom, edges, rate, opts, *, reuse_frames=False, prepared=
     base_detail_support = detail_support(inside) if reuse_frames and opts["anime_detail"] else None
     with ExitStack() as stack:
         cap = stack.enter_context(capture(work / "stereo.mp4"))
+        extension = None
+        if opts.get("stereo_extension"):
+            from vr360_disparity import ExteriorDisparity
+            flow = stack.enter_context((work / "eye-flow.bin").open("rb"))
+            extension = ExteriorDisparity(flow, geom, opts["stereo_extent"])
         pool = (stack.enter_context(ThreadPoolExecutor(max_workers=2))
                 if opts["observed_edges"] and prepared is None else None)
         precomputed = read_observations(prepared, edges[-1]) if prepared is not None else None
@@ -339,7 +346,8 @@ def finish(work, mono, geom, edges, rate, opts, *, reuse_frames=False, prepared=
                 detail = detail_frames(highcap, first, stop, rate, net, gate, grid, detail_fps,
                                        frame_at=shared.at if shared is not None else None)
             if pool is not None:
-                matches = observations(pool, cap, first, stop, radius, opts.get("donor_count", 12), geom.size)
+                matches = observations(pool, cap, first, stop, radius, opts.get("donor_count", 12), geom.size,
+                                       verify=opts.get("observed_verify", True))
             for i in range(first, stop):
                 if pool is not None:
                     sources, matched = next(matches)
@@ -348,6 +356,8 @@ def finish(work, mono, geom, edges, rate, opts, *, reuse_frames=False, prepared=
                                for eye in np.hsplit(read(cap), 2)]
                     matched = next(precomputed) if precomputed is not None else None
                 bg = read(bgcap) if shared is None else shared.at(i)
+                if extension is not None:
+                    extension.prepare(i == first)
                 seen = inside if reuse_frames else inside.copy()
                 eyes = []
                 for eye in range(2):
@@ -356,6 +366,8 @@ def finish(work, mono, geom, edges, rate, opts, *, reuse_frames=False, prepared=
                     else:
                         frame = outputs[eye]
                         np.copyto(frame, bg)
+                    if extension is not None:
+                        extension.apply(eye, frame, bg)
                     if matched is not None and (not reuse_frames or cv.countNonZero(matched[eye][1])):
                         patch, mask = matched[eye]
                         alpha = mask.astype("f") * (opts.get("observed_strength",1.0) / 255)

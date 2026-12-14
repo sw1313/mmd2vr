@@ -3,6 +3,8 @@ from contextlib import ExitStack
 import gc
 import json
 import os
+import subprocess
+from pathlib import Path
 import time
 from unittest.mock import patch
 
@@ -12,7 +14,26 @@ import comfy.sampler_helpers as samplers
 from comfy.ldm.lightricks import av_model, model as ltx_model
 from comfy.ldm.modules.attention import optimized_attention
 import latent_preview
+import folder_paths
 from comfy_extras.nodes_custom_sampler import SamplerCustomAdvanced
+
+
+def desktop_budget(device, free, loaded):
+    """CUDA can report process-local free memory on WDDM. Also check the physical card."""
+    mib = 2**20
+    budget = free - 6400 * mib
+    try:
+        card = torch.cuda.get_device_properties(device).uuid
+        available = subprocess.check_output(
+            ["nvidia-smi", "-i", f"GPU-{card}", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            timeout=3, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        physical = int(available.strip()) * mib
+        print("WDDM GPU free MiB", physical // mib, flush=True)
+        budget = min(budget, physical - 5120 * mib)
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        pass
+    return loaded + budget
 
 
 def chunk_tokens(forward):
@@ -149,12 +170,29 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
         gc.collect()
         torch.cuda.empty_cache()
         snapshot("after_release",device)
+        gate = Path(folder_paths.get_input_directory()) / "mmd-encoder.pending"
+
+        def wait_for_encoder():
+            if not gate.exists():
+                return
+            tick = time.perf_counter()
+            while gate.exists():
+                if time.perf_counter() - tick > 3600:
+                    raise RuntimeError("Timed out waiting for NVENC memory")
+                time.sleep(0.05)
+            snapshot("nvenc_handoff", device, blocked_s=round(time.perf_counter() - tick, 3))
 
         def load_for_sampling(model, *args, **kwargs):
             if model.model is not patcher.model:
                 return prepare_models(model, *args, **kwargs)
             kwargs["force_full_load"] = True
             loaded_before = model.loaded_size()
+            if gate.exists():
+                # Large temporary buffers are only needed once denoising starts.
+                # Leave space for weight patching while the previous segment drains.
+                free, _ = torch.cuda.mem_get_info(device)
+                if free < model.model_size() - loaded_before + 2048 * million:
+                    wait_for_encoder()
             began = time.perf_counter()
             patch_cache_mib = int(os.environ.get("MMD_W4A8_PATCH_CACHE_MIB", "0"))
             load_barrier_group = int(os.environ.get("MMD_W4A8_LOAD_BARRIER_GROUP", "0"))
@@ -167,10 +205,26 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
                     from .load_barrier import batched_barriers
 
                     load_scope.enter_context(batched_barriers(device, load_barrier_group))
+                if os.name == "nt":
+                    # WDDM shares the card with the desktop. Include the temporary
+                    # LoRA patch buffers and attention workspace in the load budget.
+                    free, _ = torch.cuda.mem_get_info(device)
+                    budget = desktop_budget(device, free, loaded_before)
+                    if budget < model.model_size():
+                        original_load = manager.LoadedModel.model_load
+
+                        def load_to_budget(unit, lowvram_model_memory=0, force_patch_weights=False):
+                            if unit.model.model is patcher.model:
+                                lowvram_model_memory = max(1, budget - unit.model.loaded_size())
+                            return original_load(unit, lowvram_model_memory, force_patch_weights)
+
+                        print("WDDM sampling budget MiB", max(0, budget // million), flush=True)
+                        load_scope.enter_context(patch.object(manager.LoadedModel, "model_load", load_to_budget))
                 result = prepare_models(model, *args, **kwargs)
             snapshot("actual_sampling_model_loaded", device,
                      preparation_s=round(time.perf_counter() - began, 3),
                      weights_already_loaded_MiB=round(loaded_before / million, 1))
+            wait_for_encoder()
             torch.cuda.reset_peak_memory_stats(device)
             return result
 
@@ -215,7 +269,15 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
             retained = completed and not cls.release_after_sample
             if not retained:
                 for unit in list(manager.current_loaded_models):
-                    if unit.model is not None and unit.model.model is patcher.model and unit.model_unload():
+                    if unit.model is None or unit.model.model is not patcher.model:
+                        continue
+                    release = None
+                    if completed and gate.with_name("mmd-keep-weights").exists():
+                        # Reserve decode + next guide workspace, accounting for other processes.
+                        free, _ = torch.cuda.mem_get_info(device)
+                        available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                        release = max(0, 9728 * million - available)
+                    if release != 0 and unit.model_unload(release):
                         manager.current_loaded_models.remove(unit)
                 torch.cuda.empty_cache()
             snapshot("between_grouped_windows" if retained else "before_vae_decode", device,

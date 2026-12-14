@@ -6,6 +6,8 @@
 - [nunif / iw3](https://github.com/nagadomi/nunif)、[ComfyUI](https://github.com/Comfy-Org/ComfyUI)、[ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) 从各上游获取，适用对应项目的许可证。
 - 可选的 RIFE 4.9 插帧使用 [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) 及 [ComfyUI-Frame-Interpolation](https://github.com/Fannovel16/ComfyUI-Frame-Interpolation) 提供的实现和权重。文件由用户按[模型配置](docs/models.md#可选的-rife-49-画外插帧)获取。
 
+- [ComfyUI-BFSNodes](https://github.com/alisson-anjos/ComfyUI-BFSNodes) 的参考位置与重叠逻辑用于 `comfy_nodes/vr360_nodes/sheet_overlap.py` 和 `reference_temporal_offset.py`。2026-12-14 适配 CharacterSheet 参考与 SyFe 引导的组合。保留上游 [NOTICE](comfy_nodes/vr360_nodes/NOTICE-BFS) 和 [GPLv3 正文](LICENSE)。[CharacterSheet 权重与使用说明](https://huggingface.co/Alissonerdx/LTX-Best-Face-ID)由上游另行提供。
+
 ## 模型权重和示例素材
 
 模型权重及 LoRA 适用对应上游的许可。下载前请查看模型卡和许可文件。[模型配置与来源](docs/models.md)

@@ -25,7 +25,7 @@ if (uv pip show --python .venv313/Scripts/python.exe onnxruntime 2>$null) {
     if ($LASTEXITCODE -ne 0) { throw '无法替换旧版 ONNX Runtime' }
     $ortInstallArgs = @('--reinstall-package', 'onnxruntime-gpu')
 }
-uv pip install --python .venv313/Scripts/python.exe @ortInstallArgs opencv-python-headless==4.13.0.92 segment-anything==1.0 spandrel==0.4.2 onnxruntime-gpu==1.32.0
+uv pip install --python .venv313/Scripts/python.exe @ortInstallArgs scipy opencv-python-headless==4.13.0.92 segment-anything==1.0 spandrel==0.4.2 onnxruntime-gpu==1.32.0
 if ($LASTEXITCODE -ne 0) { throw '推理依赖安装失败' }
 & .venv313/Scripts/python.exe -c "import torch, av, onnxruntime as ort; assert torch.cuda.is_available() and 'CUDAExecutionProvider' in ort.get_available_providers(); print(torch.cuda.get_device_name(0), av.__version__)"
 if ($LASTEXITCODE -ne 0) { throw 'CUDA verification failed' }
