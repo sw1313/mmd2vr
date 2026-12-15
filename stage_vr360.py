@@ -564,10 +564,23 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
                         direction_pose = None
                     if reverse:
                         (tmp / (uid + "-reverse")).touch()
+                # A global single-person sheet must not condition a group.
+                if (boxes and str(shot) in opts.get("_sheet_refs", {}) and
+                        sum(sum(b[3] >= .32 * frames[0].shape[0] for b in row) > 1
+                            for row in boxes) >= 3):
+                    opts["_sheet_refs"].pop(str(shot))
+                    getattr(geom, "id_local", {}).pop(shot, None)
+                    opts["_rear_shots"] = [v for v in opts.get("_rear_shots", ()) if str(v) != str(shot)]
+                    for name in list(opts.get("_carry_next", {})):
+                        if name.startswith(f"shot-{shot}-"):
+                            del opts["_carry_next"][name]
                 guide = None
                 if portrait:
                     try:
-                        guide = portrait.plan(frames, ids, boxes, detector, fps)
+                        guide = portrait.plan(
+                            frames, ids, boxes, detector, fps,
+                            shot=shot, bounds=(first, stop),
+                        )
                     except Exception as error:
                         # An optional pose provider must not interrupt the established expand path.
                         portrait = None
@@ -752,7 +765,7 @@ def render_shot(
     total = math.ceil((stop - first) * fps / rate)
     finish = ExteriorFinish(geom, opts) if opts.get("texture_enabled") or opts.get("palette_enabled") else None
     previous = {}
-    continuous = first in opts.get("_carry_overlap", {})
+    continuous = first in opts.get("_carry_overlap", {}) and str(shot) in opts.get("_rear_shots", ())
     overlap = opts.get("_carry_overlap", {}).get(first, opts.get("window_overlap", 8))
     next_output = first
     verify_center = opts.get("outpaint_model") == "h3" and os.environ.get("MMD_H3_PROFILE") == "1"
@@ -1018,6 +1031,7 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
                     model, engine.source(spec["rel"]), spec["start"], size, rate,
                     single_enabled=opts.get("portrait_enabled", False),
                     multi_enabled=opts.get("multi_reference", False),
+                    options=opts,
                 )
             else:
                 print("VR360 人物参考：未安装 detectors/dwpose.onnx，跳过", flush=True)

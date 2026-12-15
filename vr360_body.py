@@ -377,13 +377,22 @@ def raster(uid, geom, depth, body, entry, fit, center, near, front_depth, tick):
     return guide
 
 
-def multi_depth(uid, guidance, ids, geom, depth):
+def multi_depth(uid, guidance, ids, geom, depth, *, model=None, fps=None, input_size=None):
     """Reproject each upper-body donor's existing depth. Skip ambiguous overlaps."""
     tick = perf_counter()
     donors = {}
-    for index, (track_id, t, crop) in guidance.upper_refs.items():
-        frame = ids.index(t)
-        dep = depth[frame][crop]
+    external = {}
+    for index, (track_id, source, crop) in guidance.upper_refs.items():
+        if isinstance(source, np.ndarray):
+            if id(source) not in external:
+                rgb = cv.cvtColor(source, cv.COLOR_BGR2RGB)
+                pred, _ = model.infer_video_depth(
+                    rgb[None], target_fps=fps, input_size=input_size, device="cuda"
+                )
+                external[id(source)] = pred[0]
+            dep = external[id(source)][crop]
+        else:
+            dep = depth[ids.index(source)][crop]
         alpha = guidance.guides[index][1]
         region = alpha > 0.6
         if not region.any():
@@ -444,7 +453,10 @@ def depth_layers(tmp, uid, frames, geom, model, depth, opts, fps, guidance, ids)
     if not opts.get("body_depth"):
         return {}
     if getattr(guidance, "upper_refs", None):
-        return multi_depth(uid, guidance, list(ids), geom, depth)
+        return multi_depth(
+            uid, guidance, list(ids), geom, depth,
+            model=model, fps=fps, input_size=opts["depth_size"],
+        )
     layers = make_guide(tmp, uid, frames, geom, model, depth, opts, fps)
     if not layers:
         return {}

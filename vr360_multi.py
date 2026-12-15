@@ -1,4 +1,4 @@
-"""Window-local body references for multiple dancers. Never write into the source region."""
+"""Individually tracked body references for multiple dancers. Never write into the source region."""
 
 import cv2 as cv
 import numpy as np
@@ -256,21 +256,26 @@ def foot(q, rate, k):
         return d, samples
 
 
-def build(qs, rate, seg, upper_refs=None):
+def build(qs, rate, seg, upper_refs=None, selections=None):
     guides = []
     cache = {}
     for idx, q in enumerate(qs):
         if len(q) < 4:
             continue
-        for kind in (0, 1, 2):
-            result = upper(q, rate) if not kind else foot(q, rate, kind - 1)
+        choices = selections.get(idx, []) if selections is not None else [None]
+        parts = [(0, choice) for choice in choices] + [(1, None), (2, None)]
+        for kind, choice in parts:
+            if choice:
+                result = choice.donor, choice.rows
+            else:
+                result = upper(q, rate) if not kind else foot(q, rate, kind - 1)
             if not result:
                 continue
             d, raw = result
             samples = np.array(raw, dtype="f")
             x, y, w, h = d.box
-            if d.t not in cache:
-                cache[d.t] = seg(d.im)
+            if id(d.im) not in cache:
+                cache[id(d.im)] = seg(d.im)
             h0, w0 = d.im.shape[:2]
             gy, gx = np.ogrid[:h0, :w0]
             if not kind:
@@ -299,12 +304,16 @@ def build(qs, rate, seg, upper_refs=None):
                 )
                 strength = 0.62
             region &= (gx >= x) & (gx < x + w) & (gy >= y) & (gy < y + h)
-            alpha = np.clip((cache[d.t] - 0.17) * 1.65, 0, 1) * region
+            alpha = np.clip((cache[id(d.im)] - 0.17) * 1.65, 0, 1) * region
             if alpha.sum() < 0.05 * unit**2:
                 continue
             alpha = cv.GaussianBlur(alpha, (0, 0), max(1, unit * 0.034))
             if not kind and alpha[: int(anchor[1])].sum() < 0.09 * unit**2:
                 continue
+            donor_image = d.im
+            if choice and choice.face:
+                from vr360_people import local_face
+                donor_image, alpha = local_face(choice, alpha)
             for run in np.split(
                 samples, np.where(np.diff(samples[:, 0]) > 0.38 * rate)[0] + 1
             ):
@@ -324,6 +333,8 @@ def build(qs, rate, seg, upper_refs=None):
                             part=["upper", "leg-L", "leg-R"][kind],
                             frames=[int(q[0].t), int(q[-1].t)],
                             donor=int(d.t),
+                            rear=bool(choice and choice.rear),
+                            external=bool(choice and choice.external),
                             x=int(d.nose[0]),
                             first=int(run[0, 0]),
                             last=int(run[-1, 0]),
@@ -334,10 +345,12 @@ def build(qs, rate, seg, upper_refs=None):
                 )
                 crop = np.s_[y : y + h, x : x + w]
                 if not kind and upper_refs is not None:
-                    upper_refs[len(guides)] = (idx, d.t, crop)
+                    # External donors have no corresponding depth frame in this window.
+                    origin = d.im if choice and choice.external else d.t
+                    upper_refs[len(guides)] = (idx, origin, crop)
                 guides.append(
                     (
-                        d.im[crop].copy(),
+                        donor_image[crop].copy(),
                         alpha[crop].astype("f"),
                         anchor - [x, y],
                         unit,
@@ -349,12 +362,16 @@ def build(qs, rate, seg, upper_refs=None):
 
 
 class Planner(Base):
-    def __init__(self, *args, multi_enabled=True, single_enabled=True, **kwargs):
+    def __init__(self, *args, multi_enabled=True, single_enabled=True, options=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.multi_enabled = multi_enabled
         self.single_enabled = single_enabled
+        self.people = None
+        if multi_enabled and options and (options.get("character_sheet") or single_enabled):
+            from vr360_people import PeopleReferences
+            self.people = PeopleReferences(options)
 
-    def plan(self, frames, ids, boxes, detector, fps):
+    def plan(self, frames, ids, boxes, detector, fps, *, shot=None, bounds=None):
         if len(set(ids)) < 9:
             return None
         stride = max(1, round(fps / 8))
@@ -402,7 +419,10 @@ class Planner(Base):
             return self.seg(im)
 
         upper_refs = {}
-        guides = build(qs, self.rate, seg, upper_refs)
+        selections = None
+        if self.people is not None and bounds is not None:
+            selections = self.people.plan(self, detector, qs, shot, bounds)
+        guides = build(qs, self.rate, seg, upper_refs, selections)
         print(
             "MULTI_PLAN",
             ids[0],

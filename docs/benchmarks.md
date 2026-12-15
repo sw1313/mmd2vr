@@ -1,5 +1,7 @@
 # 测试过程与结果
 
+[多人跨镜头参考实测](experiment-multi-views.md) 覆盖三人开头、五人轨迹交接和背向短镜头，包含完整转制耗时与双眼原片保护检查。
+
 [12 月 15 日的跨设备双眼对照、采样噪声和显存实测](experiment-reproducibility.md)涵盖 10 秒完整转制与单窗口排查。
 
 早期模型、画质失败、几何校准和提速取舍见[历史实验档案](experiment-history.md)。
