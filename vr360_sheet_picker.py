@@ -14,6 +14,7 @@ import vr360_backdrop as bg
 import vr360_rear as rear
 from vr360_portrait import Planner
 from vr360_union import People
+from vr360_decode import GuideCapture
 
 
 def biggest(m):
@@ -123,7 +124,7 @@ def donor(d):
     return y >= 5 and h > 150 and w < 540 and w > 55 and len(d[4]) <= 1
 
 
-def analyze(samples, edges, fps, person, pl, rear_shots):
+def analyze(samples, edges, fps, person, pl, rear_shots, body_folder=None):
     matches = {}
     for shot, (l, r) in enumerate(zip(edges, edges[1:])):
         q = [t for t in samples if l <= t[0] * fps < r]
@@ -208,6 +209,9 @@ def analyze(samples, edges, fps, person, pl, rear_shots):
             flush=True,
         )
         matches[shot] = d
+        if body_folder is not None:
+            from vr360_body import store_match
+            store_match(body_folder, shot, d, pl, person, x, y, k, poses, l, fps)
         if rear_shots is not None:
             score = rear.orientation(poses)
             print("DIRECTION_VOTE", shot, round(float(score), 3), flush=True)
@@ -385,7 +389,7 @@ def select(ds, matches, fps, src, offset, person, p):
             continue
         j = max(rows, key=lambda i: i["score"])
         im = next(d[1] for d in ds if d[0] == j["t"])
-        cap = cv.VideoCapture(str(src))
+        cap = GuideCapture(src)
         n = round((offset + j["t"]) * fps)
         first = max(0, n - 2)
         cap.set(1, first)
@@ -551,9 +555,9 @@ def hist(im, m):
     return np.sqrt(z / max(1, z.sum()))
 
 
-def choose(samples, src, shot, seg, faces):
+def choose(samples, src, shot, seg, faces, body_folder=None):
     t0 = time.perf_counter()
-    cap = cv.VideoCapture(str(src))
+    cap = GuideCapture(src)
     cap.set(1, shot["source_frame"])
     ok, key = cap.read()
     if not ok:
@@ -635,6 +639,7 @@ def choose(samples, src, shot, seg, faces):
             for row in face_rank
         ]
     groups = {"front": [], "side": [], "back": []}
+    identities = []
     for ix, (i, im, m, p, box) in enumerate(samples):
         a, c, w, h = box
         sh = p[5:7, :2].mean(0)
@@ -659,6 +664,7 @@ def choose(samples, src, shot, seg, faces):
         ).sum()
         if hairmatch < 0.32 or clothes < 0.28:
             continue
+        identities.append(ix)
         # Penalize foreshortening, cut-offs, occluded body and off-axis poses.
         erect = (
             abs(sh[0] - hip[0]) / H
@@ -808,6 +814,9 @@ def choose(samples, src, shot, seg, faces):
     cap.release()
     if len(picks) != 4:
         return None
+    if body_folder is not None:
+        from vr360_body import store_body
+        store_body(body_folder, shot["source_frame"], samples, identities, picks)
     print(
         "SHEET_FRAMES",
         json.dumps(picks),
@@ -817,7 +826,7 @@ def choose(samples, src, shot, seg, faces):
     return sheet
 
 
-def run(folder, src, edges, rate, offset, det, gpu, rear_reference=True):
+def run(folder, src, edges, rate, offset, det, gpu, rear_reference=True, body_depth=False):
     cv.setNumThreads(2)
     person = People(det / "person.onnx", gpu)
     pl = Planner(det / "dwpose.onnx", None, 0, None, rate)
@@ -838,7 +847,8 @@ def run(folder, src, edges, rate, offset, det, gpu, rear_reference=True):
         samples.append((t, image, np.uint8(np.clip(mask * 255, 0, 255)), rect, boxes))
     del frames
     rear_shots = set() if rear_reference else None
-    matches = analyze(samples, edges, rate, person, pl, rear_shots)
+    body_folder = folder if body_depth else None
+    matches = analyze(samples, edges, rate, person, pl, rear_shots, body_folder)
     if not matches:
         return
     cap = cv.VideoCapture(str(src))
@@ -867,11 +877,13 @@ def run(folder, src, edges, rate, offset, det, gpu, rear_reference=True):
         pool.extend(scan(src, first, count, stride, fps, person, pl, seg, faces))
         faces = sorted(faces, key=lambda f: f[0], reverse=True)[:30]
         for fid, info in list(pending.items()):
-            sheet = choose(pool, src, info, seg, faces)
+            sheet = choose(pool, src, info, seg, faces, body_folder)
             if sheet is None:
                 continue
             for shot, ref in refs.items():
                 if ref["source_frame"] == fid:
+                    if body_depth and (folder / f"body-{fid}.npz").exists():
+                        (folder / f"bodylink-{shot}.txt").write_text(str(fid))
                     if not cv.imwrite(str(folder / f"sheet-{shot}.png"), sheet):
                         raise OSError("Cannot write character sheet")
             del pending[fid]
@@ -890,7 +902,7 @@ def run(folder, src, edges, rate, offset, det, gpu, rear_reference=True):
 
 
 if __name__ == "__main__":
-    _, folder, src, edges, rate, offset, det, gpu, rear_enabled = sys.argv
+    _, folder, src, edges, rate, offset, det, gpu, rear_enabled, *extra = sys.argv
     run(
         Path(folder),
         Path(src),
@@ -900,4 +912,5 @@ if __name__ == "__main__":
         Path(det),
         bool(int(gpu)),
         bool(int(rear_enabled)),
+        bool(extra and int(extra[0])),
     )

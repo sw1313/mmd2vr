@@ -23,6 +23,7 @@ from stage_background import ray_grid
 from stage_context import is_cut, projection
 import stage_model
 import vr360_sheet
+from vr360_decode import GuideCapture
 from vr360_guides import BackgroundExtension, choose
 from vr360_rim import OverlapToneRim, SmoothRim
 from vr360_order import has_late_reference, opening_order, reverse_guide
@@ -73,6 +74,9 @@ class Geometry:
             .clip(-1e4, 1e4)
             .astype("f")
         )
+        # Use the same 1/32-pixel interpolation grid for RGB and SyFe on
+        # builds where floating-point remap uses different precision.
+        self.guide_maps = cv.convertMaps(self.px, self.py, cv.CV_16SC2)
         self.invalid = (
             (z <= 0)
             | (self.px < -0.5)
@@ -88,7 +92,7 @@ class Geometry:
 
     def guide(self, frame):
         image = cv.remap(
-            frame, self.px, self.py, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
+            frame, *self.guide_maps, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
         )
         image[self.invalid] = 0
         return image
@@ -101,10 +105,8 @@ class Geometry:
 
 @contextlib.contextmanager
 def capture(path):
-    cap = cv.VideoCapture(str(path))
+    cap = GuideCapture(path)
     try:
-        if not cap.isOpened():
-            raise OSError(f"无法打开 {path}")
         yield cap
     finally:
         cap.release()
@@ -562,6 +564,7 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
                         direction_pose = None
                     if reverse:
                         (tmp / (uid + "-reverse")).touch()
+                guide = None
                 if portrait:
                     try:
                         guide = portrait.plan(frames, ids, boxes, detector, fps)
@@ -575,7 +578,8 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
                 if needs_background or (palette and start == 0):
                     (tmp / (uid + "-people.json")).write_text(json.dumps(boxes))
                 if model is not None:
-                    write_depth(tmp, uid, frames, boxes, fps, vr360_sheet.local(geom, shot), model, opts, reverse=reverse)
+                    write_depth(tmp, uid, frames, boxes, fps, vr360_sheet.local(geom, shot), model, opts,
+                                reverse=reverse, guidance=guide, ids=ids)
                 print(f"VR360 外围条件 {uid}", flush=True)
     if model is not None:
         import torch

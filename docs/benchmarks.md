@@ -1,5 +1,7 @@
 # 测试过程与结果
 
+[12 月 15 日的跨设备双眼对照、采样噪声和显存实测](experiment-reproducibility.md)涵盖 10 秒完整转制与单窗口排查。
+
 早期模型、画质失败、几何校准和提速取舍见[历史实验档案](experiment-history.md)。
 
 [12 月 14 日的多人独立参考、接缝修正、训练取舍和群晖调度实测](experiment-multi-seam.md)。下文保留之前的测试条件。

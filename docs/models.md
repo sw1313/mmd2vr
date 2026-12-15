@@ -68,6 +68,7 @@ Docker 镜像提供已验证的 ComfyUI 环境。Windows 可以复用现有兼�
 
 - 局部脸参考使用 [DWPose ONNX](https://huggingface.co/yzd-v/DWPose/blob/main/dw-ll_ucoco_384.onnx)，放在 LTX 扩画权重目录的 `detectors/dwpose.onnx`。缺少权重时跳过脸部引导。
 
+- 「按人物比例引导画外头肩与躯干」默认关闭。需启用 Union 和外围深度图引导。单人需开启全身多视图参考，多人需启用独立跟踪。参考不足或轨迹冲突时会跳过。可在日志中查找 `BODY_DEPTH_APPLIED` 核对实际生效的帧数。[单人和多人验证](experiment-reproducibility.md)
 - 多人独立参考使用上面的 person、DWPose、ISNet 三个 ONNX 模型，不依赖 CharacterSheet 权重。开启自动切镜和原片参考掩码。多人轨迹按窗口建立，在可用关节足够时才估算比例。多人交叉、严重遮挡、后续没有可见参考都可能导致跳过。用日志中的 `MULTI_TRACK` 核对每个角色的参考源帧，`MULTI_PLAN` 记录准备耗时。
 - 单人的「自动全身多视图参考」在内置 LTX 质量档默认开启，快速档关闭。检查片段开头 10 秒内符合条件的镜头，自动从原片选取可用脸部和服装视图。背向判断用于避开正脸误引导。只有符合条件的同镜头背向窗口才交接参考，需开启 D4，重叠至少 8 帧。实际使用见 `AUTO_ID_ACTIVE`。未安装对应权重时不执行此路径。
 - 「同镜头空景锁定（New SyFe）」是质量档的引导处理，继续使用 SyFe Union 权重。需要 D4、同镜头重叠和可信的背景位置，避免把出框肢体当成空景。只有一个窗口的镜头没有可交接的空景。

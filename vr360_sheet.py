@@ -27,6 +27,7 @@ def stereographic(core, angle, curve, keep, radius=278.0):
     lat = np.arcsin(rays[:, :, 1])
     g.px = (w * 0.5 - 0.5 + lon * focal).astype("f")
     g.py = np.clip(h * 0.5 - 0.5 + np.tan(lat) * focal, -10000, 10000).astype("f")
+    g.guide_maps = cv.convertMaps(g.px, g.py, cv.CV_16SC2)
     g.invalid = (
         (g.px < -0.5)
         | (g.py < -0.5)
@@ -112,6 +113,7 @@ def prepare(tmp, src, root, geom, edges, rate, spec, angle, warps):
                 str(detectors),
                 str(int(opts.get("detector_cuda", True))),
                 str(int(opts.get("rear_reference", False))),
+                str(int(bool(opts.get("body_depth") and opts.get("union_enabled") and opts.get("depth_enabled", True)))),
             ],
             check=True,
         )

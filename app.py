@@ -362,6 +362,7 @@ def submit(
     source_mask_outside=0.10,
     portrait_enabled=CONTROLS["portrait_enabled"][1],
     multi_reference=CONTROLS["multi_reference"][1],
+    body_depth=CONTROLS["body_depth"][1],
     character_sheet=CONTROLS["character_sheet"][1],
     rear_reference=CONTROLS["rear_reference"][1],
     rear_continuity=CONTROLS["rear_continuity"][1],
@@ -517,6 +518,7 @@ def submit(
             source_mask_outside=source_mask_outside,
             portrait_enabled=portrait_enabled,
             multi_reference=multi_reference,
+            body_depth=body_depth,
             character_sheet=character_sheet,
             rear_reference=rear_reference,
             rear_continuity=rear_continuity,
@@ -1043,7 +1045,7 @@ def profile_match(selection, settings):
         # Seam controls are independent of the interpolation choice. Changing the
         # lock or either eye's blend width must not silently turn off quality RIFE.
         if model == selection and all(settings.get(key) == value for key, value in target.items()
-                                      if key not in SEAM_FIELDS and key not in ("multi_reference", "character_sheet", "rear_reference", "rear_continuity")):
+                                      if key not in SEAM_FIELDS and key not in ("multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity")):
             return level
     return None
 

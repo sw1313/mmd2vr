@@ -1,4 +1,4 @@
-"""Background-only depth control for the LTX Union adapter."""
+"""Background and matched body depth control for the LTX Union adapter."""
 
 import sys
 
@@ -148,7 +148,7 @@ def load_depth():
     return model.eval().cuda()
 
 
-def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=False):
+def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=False, guidance=None, ids=()):
     from stage_vr360 import writer, LOSSLESS
 
     rgb = np.stack([cv.cvtColor(im, cv.COLOR_BGR2RGB) for im in frames])
@@ -174,7 +174,10 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
     base_gate = np.clip((outside - opts["depth_margin"]) / opts["depth_feather"], 0, 1)
     # Plane fitting uses every sixth projected sample. Remap at those exact
     # positions instead of constructing two full panoramas for each fit.
-    px, py = np.ascontiguousarray(geom.px[::6, ::6]), np.ascontiguousarray(geom.py[::6, ::6])
+    px, py = cv.convertMaps(geom.px[::6, ::6], geom.py[::6, ::6], cv.CV_16SC2)
+    from vr360_body import apply_depth, depth_layers
+
+    layers = depth_layers(tmp, uid, frames, geom, model, depth, opts, fps, guidance, ids)
     fits, masks = [], []
     for dep, boxes in zip(depth, people, strict=True):
         erp = cv.remap(dep, px, py, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
@@ -199,7 +202,10 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
             edge = geom.guide(actor_mask(dep.shape, boxes, edge_only=True))
             clearance = cv.distanceTransform(1 - edge, cv.DIST_L2, 5)
             gate = gate * np.clip((clearance - 55) / 64, 0, 1)
-        masks.append(gate.reshape(20, 32, 40, 32).min(axis=(1, 3)))
+        cells = gate.reshape(20, 32, 40, 32).min(axis=(1, 3))
+        if len(masks) in layers:
+            cells = np.maximum(cells, layers[len(masks)][-1])
+        masks.append(cells)
     # Pack attention weights in the temporal order that the video VAE sees.
     if reverse:
         masks.reverse()
@@ -215,9 +221,9 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
     columns = slice(left, left + width)
     rays = np.ascontiguousarray(rays[:, columns])
     alpha = np.ascontiguousarray(alpha[:, columns])
-    remap_x = np.ascontiguousarray(geom.px[:, columns])
-    remap_y = np.ascontiguousarray(geom.py[:, columns])
+    remap_x, remap_y = cv.convertMaps(geom.px[:, columns], geom.py[:, columns], cv.CV_16SC2)
     with writer(tmp / (uid + "-depth.mkv"), width, 640, fps, LOSSLESS) as stream:
+        changed = 0
         indices = range(len(depth) - 1, -1, -1) if reverse else range(len(depth))
         for i in indices:
             dep = depth[i]
@@ -228,4 +234,8 @@ def write_depth(tmp, uid, frames, people, fps, geom, model, opts, *, reverse=Fal
                 dep, remap_x, remap_y, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
             )
             image = np.rint(255 * (erp * alpha + surface * (1 - alpha))).astype("uint8")
+            if i in layers:
+                changed += apply_depth(image, layers[i], left, inner)
             stream.write(cv.cvtColor(image, cv.COLOR_GRAY2BGR).tobytes())
+    if layers:
+        print("BODY_DEPTH_APPLIED", uid, len(layers), "frames", changed, "pixels", flush=True)

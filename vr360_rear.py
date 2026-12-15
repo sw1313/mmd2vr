@@ -4,6 +4,7 @@ import json
 import time
 
 import cv2 as cv
+from vr360_decode import GuideCapture
 import numpy as np
 
 
@@ -133,7 +134,7 @@ def make(folder, shot, src, rate, offset, samples, donor, pl, det, seg, find):
     if len(chosen) < 4:
         chosen.append(key)
     sheet = np.full((1024, 1536, 3), 255, "u1")
-    cap = cv.VideoCapture(str(src))
+    cap = GuideCapture(src)
     picked = {}
     # Keep the neck and shoulders with the hair, without a synthetic or front-facing face.
     try:

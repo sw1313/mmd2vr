@@ -161,6 +161,7 @@ def runtime_signature(root, comfy, python, directories, models, *, h3=False, ggu
         stat = path.stat()
         selected.append((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
     files = [root / name for name in ("vr360_graph.json", "stage_vr360.py", "stage_model.py", "vr360_resume.py")]
+    files.extend(root / name for name in ("vr360_decode.py", "vr360_guides.py"))
     if h3:
         files.extend(root / name for name in ("h3_graph.json", "vr360_h3.py"))
         files.extend(sorted((root / "comfy_nodes" / "h3_nodes").rglob("*.py")))

@@ -104,6 +104,7 @@ CONTROLS = {
     "source_mask_outside": ("原片以外区域权重", 0.10, 0, 1, 0.05),
     "portrait_enabled": ("局部脸参考", True, None, None, None),
     "multi_reference": ("多人独立跟踪与姿态参考", True, None, None, None),
+    "body_depth": ("按人物比例引导画外头肩与躯干", False, None, None, None),
     "character_sheet": ("自动全身多视图参考（CharacterSheet）", False, None, None, None),
     "rear_reference": ("自动背向参考", True, None, None, None),
     "rear_continuity": ("背向镜头跨窗口连续参考", True, None, None, None),
@@ -343,7 +344,7 @@ LTX_ONLY = {
     "window_frames", "opening_window_frames", "generation_order", "window_overlap", "vae_tiled", "vae_tile", "source_strength",
     "source_attention", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
     "depth_attention", "depth_size", "depth_smoothing", "protect_actors", "depth_margin",
-    "depth_feather", "joint_audio", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
+    "depth_feather", "joint_audio", "portrait_enabled", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     "front_only",
 }
 
@@ -357,7 +358,7 @@ CUSTOM_ASSET_DIRS = {
 CUSTOM_FEATURES = {
     "union": {
         "union_enabled": False, "union_variant": "official", "union_weight": 0.0,
-        "depth_enabled": False, "depth_strength": 0.0, "depth_attention": 0.0,
+        "depth_enabled": False, "depth_strength": 0.0, "depth_attention": 0.0, "body_depth": False,
         "depth_size": 392, "depth_smoothing": 0, "protect_actors": False,
         "depth_margin": 0, "depth_feather": 1,
         "h3_union": False, "h3_strength": 1.0,
@@ -513,7 +514,7 @@ GROUPS = {
     ),
     "原片参考与掩码": (
         "source_strength", "source_attention", "source_mask_enabled",
-        "source_mask_inside", "source_mask_outside", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
+        "source_mask_inside", "source_mask_outside", "portrait_enabled", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     ),
     "生成前外围背景延续": (
         "guide_extension_enabled", "guide_extension_width", "guide_extension_margin",
@@ -609,6 +610,7 @@ CONTROL_INFO = {
     "character_sheet": "质量档默认开启，快速档关闭。自动切镜时检查开头 10 秒的单人出框镜头，从原片匹配脸和服饰。缺少权重或可靠参考时跳过。",
     "rear_reference": "配合全身多视图参考，根据多帧肩胯朝向识别背影，并为同一镜头选择背面参考。背面素材不足时跳过。",
     "rear_continuity": "配合背向参考与 D4，把前一窗口的画外内容传给同镜头下一窗口，减少重影和比例跳变。重叠不足 8 帧时跳过，默认 8 帧在命中时调整为 9 帧。",
+    "body_depth": "在 Union 深度引导开启时生效。单人使用全身多视图匹配到的比例，多人沿各自轨迹定位。只引导画外头肩与躯干，重叠不清或参考不足时跳过。",
     "multi_reference": "多人出框时，按人跟踪服饰和关节，用同一窗口内的身体比例和姿态引导画外头肩与腿脚。匹配不清时跳过。需要自动切镜、原片参考掩码、人物检测、DWPose 和 ISNet。",
     "portrait_enabled": "单人镜头脸部出框时，自动从可靠的原片姿态和后续画面取样，只引导画外脸部。需要自动切分和原片参考掩码。多人、朝向不明或缺少 DWPose 时自动跳过。",
     "source_mask_outside": "开启参考掩码时生效。调低会弱化对原片外填充区域的参考，也会弱化该处已有的舞台参考。",
@@ -666,7 +668,7 @@ LTX_DEFAULTS = {
     **{name: CONTROLS[name][1] for name in (
         "outpaint_checkpoint", *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS, "steps", "front_only", "union_enabled", "union_variant", "union_weight",
         "depth_enabled", "depth_strength",
-        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled", "multi_reference", "character_sheet", "rear_reference", "rear_continuity",
+        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     )},
 }
 

@@ -256,7 +256,7 @@ def foot(q, rate, k):
         return d, samples
 
 
-def build(qs, rate, seg):
+def build(qs, rate, seg, upper_refs=None):
     guides = []
     cache = {}
     for idx, q in enumerate(qs):
@@ -333,6 +333,8 @@ def build(qs, rate, seg):
                     flush=True,
                 )
                 crop = np.s_[y : y + h, x : x + w]
+                if not kind and upper_refs is not None:
+                    upper_refs[len(guides)] = (idx, d.t, crop)
                 guides.append(
                     (
                         d.im[crop].copy(),
@@ -399,7 +401,8 @@ class Planner(Base):
                 )
             return self.seg(im)
 
-        guides = build(qs, self.rate, seg)
+        upper_refs = {}
+        guides = build(qs, self.rate, seg, upper_refs)
         print(
             "MULTI_PLAN",
             ids[0],
@@ -408,11 +411,12 @@ class Planner(Base):
             round(time.perf_counter() - tick, 3),
             flush=True,
         )
-        return Guidance(guides, self.rate) if guides else None
+        return Guidance(guides, self.rate, upper_refs) if guides else None
 
 
 class Guidance:
-    def __init__(self, guides, rate):
+    def __init__(self, guides, rate, upper_refs=None):
+        self.upper_refs = upper_refs or {}
         self.guides = guides
         self.rate = rate
 
@@ -436,11 +440,11 @@ class Guidance:
                 )
         return Single.load(path)
 
-    def apply(self, image, geom, frame_id, weights):
-        best = np.zeros(image.shape[:2], "f")
-        other = np.zeros_like(best)
-        fill = np.zeros_like(image)
-        for im, alpha, anchor, unit, run, strength in self.guides:
+    def placements(self, geom, frame_id, upper_only=False):
+        """Use the same donor, position, rotation and scale for RGB and depth."""
+        for index, (_, alpha, anchor, unit, run, strength) in enumerate(self.guides):
+            if upper_only and index not in self.upper_refs:
+                continue
             if not run[0, 0] <= frame_id <= run[-1, 0]:
                 continue
             x, y, size, angle = [
@@ -466,6 +470,14 @@ class Guidance:
             a = (
                 cv.remap(alpha, mx, my, cv.INTER_LINEAR) * roi[sl] * strength * fade
             ).astype("f")
+            yield index, sl, mx, my, a
+
+    def apply(self, image, geom, frame_id, weights):
+        best = np.zeros(image.shape[:2], "f")
+        other = np.zeros_like(best)
+        fill = np.zeros_like(image)
+        for index, sl, mx, my, a in self.placements(geom, frame_id):
+            im = self.guides[index][0]
             win = a > best[sl]
             other[sl] = np.maximum(other[sl], np.minimum(best[sl], a))
             fill[sl][win] = cv.remap(im, mx, my, cv.INTER_LINEAR)[win]

@@ -9,6 +9,7 @@ from scipy.ndimage import distance_transform_edt
 import stage_background as stage
 import engine
 from vr360_union import actor_mask
+from vr360_decode import GuideCapture
 
 
 class BackgroundExtension:
@@ -63,7 +64,7 @@ def choose(path, edges, angle, aspect, rate):
         return {}
     sift = cv.SIFT_create(nfeatures=1600, contrastThreshold=0.017)
     library = {k: stage.small_view(v, -1, sift) for k, v in images.items()}
-    cap = cv.VideoCapture(str(path))
+    cap = GuideCapture(path)
     rows = []
     warps = {}
     try:

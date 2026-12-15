@@ -256,6 +256,8 @@ class MMDW4A8ResidentSampler(SamplerCustomAdvanced):
                 for block in net.transformer_blocks:
                     stack.enter_context(patch.object(block.ff, "forward", chunk_tokens(block.ff.forward)))
                 stack.enter_context(patch.object(latent_preview,"prepare_callback",traced))
+                from .portable_noise import consistent_noise
+                stack.enter_context(consistent_noise())
                 result = SamplerCustomAdvanced.execute(noise,guider,sampler,sigmas,latent_image)
                 completed = True
                 return result
