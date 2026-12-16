@@ -167,7 +167,7 @@ def runtime_signature(root, comfy, python, directories, models, *, h3=False, ggu
         files.extend(sorted((root / "comfy_nodes" / "h3_nodes").rglob("*.py")))
         files.extend(sorted((comfy / "comfy/ldm/minimax").rglob("*.py")))
     else:
-        files.extend(root / name for name in ("vr360_multi.py", "vr360_people.py"))
+        files.extend(root / name for name in ("vr360_multi.py", "vr360_people.py", "vr360_zoom.py"))
         files.extend(sorted((root / "comfy_nodes" / "vr360_nodes").rglob("*.py")))
     if gguf_nodes is not None:
         files.extend(sorted(gguf_nodes.glob("*.py")))

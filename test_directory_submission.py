@@ -314,6 +314,8 @@ class DirectorySubmissionTests(unittest.TestCase):
                 self.assertEqual((options["opening_window_frames"], options["generation_order"]), (153, "自动"))
                 self.assertIs(options["portrait_enabled"], True)
                 self.assertIs(options["multi_reference"], True)
+                self.assertIs(options["zoom_reference"], True)
+                self.assertEqual(app.profile_match(model, dict(options, zoom_reference=False)), name)
                 self.assertEqual(app.profile_match(model, dict(options, multi_reference=False)), name)
         _, options = app.generation_profile("快速", "h3")
         self.assertNotIn("portrait_enabled", options)
@@ -326,6 +328,11 @@ class DirectorySubmissionTests(unittest.TestCase):
         saved = json.loads(app.get_job(key)["spec"])["vr360"]
         self.assertEqual(outpaint_adapters(saved), expected)
         self.assertIs(saved["multi_reference"], True)
+        self.assertIs(saved["zoom_reference"], True)
+        _, key = self.submit(self.src / "集合/a.mp4", zoom_reference=False)
+        saved = json.loads(app.get_job(key)["spec"])["vr360"]
+        self.assertIs(saved["zoom_reference"], False)
+        self.assertIs(saved["portrait_enabled"], True)
         _, key = self.submit(self.src / "集合/a.mp4", multi_reference=False)
         saved = json.loads(app.get_job(key)["spec"])["vr360"]
         self.assertIs(saved["multi_reference"], False)

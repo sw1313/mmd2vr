@@ -69,6 +69,7 @@ Docker 镜像提供已验证的 ComfyUI 环境。Windows 可以复用现有兼�
 - 局部脸参考使用 [DWPose ONNX](https://huggingface.co/yzd-v/DWPose/blob/main/dw-ll_ucoco_384.onnx)，放在 LTX 扩画权重目录的 `detectors/dwpose.onnx`。缺少权重时跳过脸部引导。
 
 - 「按人物比例引导画外头肩与躯干」默认关闭。需启用 Union 和外围深度图引导。单人需开启全身多视图参考，多人需启用独立跟踪。参考不足或轨迹冲突时会跳过。可在日志中查找 `BODY_DEPTH_APPLIED` 核对实际生效的帧数。[单人和多人验证](experiment-reproducibility.md)
+- 「快速变焦头肩参考」在 LTX 快速档和质量档默认开启。需开启自动切镜、原片参考掩码和局部脸参考，并在同一检测器目录提供 `person.onnx`、`dwpose.onnx` 和 `isnetis.onnx`。只处理不同源帧不足 9 张、没有其他人物参考接管的短窗口。可通过 `ZOOM_LOCK` 核对目标帧和参考帧，通过 `ZOOM_TIME` 查看匹配准备耗时。[触发条件与局限](experiment-short-zoom.md)
 - 「多人独立跟踪与姿态参考」需要自动切镜、原片参考掩码及 person、DWPose、ISNet 三个 ONNX 模型。先在窗口内按服饰与姿态建立轨迹，再用可靠关节推算每个人的身体比例。开启「局部脸参考」后按人对齐眼睛和脸部姿态。多人交叉、遮挡或候选难以区分时可能跳过。
 - 「自动全身多视图参考」在内置 LTX 质量档开启、快速档关闭。多人路径从原片其他镜头匹配同一人的参考，分割后仅用于对应的画外区域，不需要 CharacterSheet LoRA 权重。关闭多视图时仍可用当前窗口的独立跟踪。开启「自动背向参考」后，按人结合相邻帧的肩、髋方向判断背向，背向时跳过正脸。开启「背向镜头跨窗口连续参考」后，同一镜头的重叠帧可用于延续人物和参考姿态，切镜后重新匹配。
 - 通过 `MULTI_GALLERY` 核对候选数量与取样耗时，`MULTI_ID` 核对人物匹配、背向、局部脸与跨窗衔接，`MULTI_TRACK` 核对参考源帧，`MULTI_PLAN` 查看准备耗时。[多人实测与限制](experiment-multi-views.md)

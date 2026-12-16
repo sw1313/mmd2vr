@@ -23,6 +23,7 @@ from stage_background import ray_grid
 from stage_context import is_cut, projection
 import stage_model
 import vr360_sheet
+import vr360_zoom
 from vr360_decode import GuideCapture
 from vr360_guides import BackgroundExtension, choose
 from vr360_rim import OverlapToneRim, SmoothRim
@@ -57,6 +58,7 @@ class Geometry:
         self.background_extension = None
         self.backdrop = None
         self.size = (width, height)
+        self.focal = width / (2 * math.tan(math.radians(angle / 2)))
         self.mx, self.my, self.outer = projection(width, height, angle, curve, keep)
         lon, lat = np.meshgrid(
             ((np.arange(1280) + 0.5) / 1280 - 0.5) * 2 * np.pi,
@@ -527,7 +529,10 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
     detector = People(detectors / "person.onnx", opts.get("detector_cuda", False))
     model = load_depth() if depth else None
     fps = opts["generation_fps"]
-    with capture(path) as cap:
+    zoom = None
+    zoom_enabled = (portrait and opts.get("portrait_enabled") and opts.get("zoom_reference", True)
+                    and (detectors / "isnetis.onnx").is_file())
+    with capture(path) as cap, contextlib.ExitStack() as cleanup:
         for shot, (first, stop) in enumerate(zip(edges, edges[1:])):
             needs_background = extend and shot not in matched_shots
             previous_boxes = {}
@@ -588,6 +593,19 @@ def prepare_controls(path, tmp, geom, edges, rate, opts, matched_shots=(), portr
                     else:
                         if guide:
                             guide.save(tmp / (uid + "-portrait.npz"))
+                if (zoom_enabled and portrait and not guide and len(set(ids)) < 9
+                        and shot not in matched_shots and str(shot) not in opts.get("_sheet_refs", {})):
+                    try:
+                        if zoom is None:
+                            zoom = vr360_zoom.ShortZoom(
+                                path, edges[-1], detector, portrait, detectors, rate, geom.focal,
+                                opts.get("detector_cuda", False),
+                            )
+                            cleanup.callback(zoom.close)
+                        zoom.prepare(tmp, uid, ids, geom)
+                    except (OSError, RuntimeError, cv.error) as exc:
+                        print(f"VR360 快速变焦参考不可用 {uid}：{exc}", flush=True)
+                        zoom_enabled = False
                 if needs_background or (palette and start == 0):
                     (tmp / (uid + "-people.json")).write_text(json.dumps(boxes))
                 if model is not None:
@@ -618,12 +636,14 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
     portrait_path = tmp / (uid + "-portrait.npz")
     portrait = None
     painted = 0
+    zoom = vr360_zoom.load(tmp, uid)
     if portrait_path.is_file():
         from vr360_multi import Guidance
         portrait = Guidance.load(portrait_path)
+        portrait_path.unlink()
+    if portrait or zoom:
         weights = source_weights(geom, opts)
         portrait_weights = np.broadcast_to(weights, (len(ids), *weights.shape)).copy()
-        portrait_path.unlink()
     extend = opts.get("guide_extension_enabled", False) and warp is None
     if extend:
         if geom.background_extension is None:
@@ -646,17 +666,20 @@ def generate_window(instance, tmp, cap, geom, warp, shot, start, ids, opts):
                 geom.background_extension.apply(image, frame, nearby)
             if portrait:
                 painted += portrait.apply(image, geom, target, portrait_weights[i])
+            elif zoom:
+                vr360_zoom.apply(image, zoom, target, portrait_weights[i])
             canvas = image[:, left:left + width]
             enc.write(canvas.tobytes())
             if i >= capture_from:
                 guides.append(canvas.copy())
             source.append(geom.project(frame))
-    if portrait:
+    if portrait or zoom:
         np.save(tmp / (uid + "-source.npy"), portrait_weights[::-1] if reverse else portrait_weights)
-        label = "多人独立参考" if isinstance(portrait, Guidance) else "局部脸参考"
-        print(f"VR360 {label} {uid} · {painted} 帧", flush=True)
     elif opts.get("source_mask_enabled"):
         write_source_mask(tmp / (uid + "-source.npy"), geom, len(ids), opts)
+    if portrait:
+        label = "多人独立参考" if isinstance(portrait, Guidance) else "局部脸参考"
+        print(f"VR360 {label} {uid} · {painted} 帧", flush=True)
     if reverse:
         reverse_guide(guide, LOSSLESS)
     camera_path = tmp / (uid + "-camera.npy")
@@ -794,8 +817,11 @@ def render_shot(
             originals = source_frames(cap, [ids[i] for i in picks])
             finish.fit_palette((raw, read_panorama(files[i]), people[i]) for i,raw in zip(picks, originals))
         bgs = []
+        zoom = vr360_zoom.load(tmp, uid)
         for k, file in enumerate(files):
             image = read_panorama(file)
+            if zoom:
+                vr360_zoom.apply(image, zoom, ids[k])
             bg = finish.project(image) if finish is not None else cv.remap(
                 image, geom.sx, geom.sy, cv.INTER_CUBIC, borderMode=cv.BORDER_WRAP
             )
