@@ -103,6 +103,7 @@ CONTROLS = {
     "source_mask_inside": ("原片有效区域权重", 1.0, 0, 1, 0.05),
     "source_mask_outside": ("原片以外区域权重", 0.10, 0, 1, 0.05),
     "portrait_enabled": ("局部脸参考", True, None, None, None),
+    "natural_framing": ("保持人物比例，允许自然出框", True, None, None, None),
     "zoom_reference": ("快速变焦头肩参考", True, None, None, None),
     "multi_reference": ("多人独立跟踪与姿态参考", True, None, None, None),
     "body_depth": ("按人物比例引导画外头肩与躯干", False, None, None, None),
@@ -345,7 +346,7 @@ LTX_ONLY = {
     "window_frames", "opening_window_frames", "generation_order", "window_overlap", "vae_tiled", "vae_tile", "source_strength",
     "source_attention", "union_enabled", "union_variant", "union_weight", "depth_enabled", "depth_strength",
     "depth_attention", "depth_size", "depth_smoothing", "protect_actors", "depth_margin",
-    "depth_feather", "joint_audio", "portrait_enabled", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
+    "depth_feather", "joint_audio", "portrait_enabled", "natural_framing", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     "front_only",
 }
 
@@ -515,7 +516,7 @@ GROUPS = {
     ),
     "原片参考与掩码": (
         "source_strength", "source_attention", "source_mask_enabled",
-        "source_mask_inside", "source_mask_outside", "portrait_enabled", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
+        "source_mask_inside", "source_mask_outside", "portrait_enabled", "natural_framing", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     ),
     "生成前外围背景延续": (
         "guide_extension_enabled", "guide_extension_width", "guide_extension_margin",
@@ -612,6 +613,7 @@ CONTROL_INFO = {
     "rear_reference": "配合全身多视图参考，根据连续多帧的肩胯朝向选择背面参考。多人镜头按人判断，背向时不使用正脸。",
     "rear_continuity": "单人背向镜头配合 D4 延续画外内容，需要至少 8 帧重叠。多人镜头按重叠区轨迹延续每个人的参考和姿态，遇到切镜或身份冲突时重选。",
     "body_depth": "在 Union 深度引导开启时生效。单人使用全身多视图匹配到的比例，多人沿各自轨迹定位。只引导画外头肩与躯干，重叠不清或参考不足时跳过。",
+    "natural_framing": "沿用原片边缘的人物尺度。普通近景、快速变焦和多人镜头允许头部、手脚只露出一部分。已有脸部、躯干和腿部参考按可见范围裁切，具体效果取决于参考和模型。",
     "zoom_reference": "开启局部脸参考、自动切镜和原片参考掩码时，对不足 9 张不同输入帧的快速变焦镜头逐帧匹配。只在单人头肩出框且服饰特征能连续对应时补充画外参考。需要 DWPose 和 ISNet。",
     "multi_reference": "多人出框时，按人跟踪服饰和关节，结合身体比例和姿态引导画外头肩与腿脚。搭配全身多视图参考时会从其他镜头挑选同一人物的参考。匹配不清时跳过。需要自动切镜、原片参考掩码、人物检测、DWPose 和 ISNet。",
     "portrait_enabled": "只引导画外脸部。多人镜头需开启多人独立跟踪，按人对齐眼睛和脸部姿态。需自动切分、原片参考掩码和 DWPose，朝向不明时跳过。",
@@ -670,7 +672,7 @@ LTX_DEFAULTS = {
     **{name: CONTROLS[name][1] for name in (
         "outpaint_checkpoint", *OUTPAINT_MIX_FIELDS, *SEAM_FIELDS, "steps", "front_only", "union_enabled", "union_variant", "union_weight",
         "depth_enabled", "depth_strength",
-        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
+        "depth_attention", "window_frames", "opening_window_frames", "generation_order", "portrait_enabled", "natural_framing", "zoom_reference", "multi_reference", "body_depth", "character_sheet", "rear_reference", "rear_continuity",
     )},
 }
 

@@ -24,6 +24,7 @@ from stage_context import is_cut, projection
 import stage_model
 import vr360_sheet
 import vr360_zoom
+import vr360_framing
 from vr360_decode import GuideCapture
 from vr360_guides import BackgroundExtension, choose
 from vr360_rim import OverlapToneRim, SmoothRim
@@ -986,6 +987,15 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
                 raise FileNotFoundError("自定义 LTX 模型缺少 GGUF 加载器")
             gguf_nodes = loader.parent
         print(f"自定义扩画模型 {manifest['label']}", flush=True)
+    if not h3 and opts.get("natural_framing", True):
+        # Reuse the same text condition for every ordinary window. Keep the
+        # bundled embedding when no matching text encoder is available.
+        encoders = ("gemma_3_12B_it_fp4_mixed.safetensors", "ltx-2.3_text_projection_bf16.safetensors")
+        if manifest or ltx25 or opts["prompt"] != DEFAULT_PROMPT or all(
+            (Path(directories["text_encoders"]) / name).is_file() for name in encoders
+        ):
+            opts["prompt"] = vr360_framing.prompt(opts["prompt"])
+        print("VR360 保持人物比例，允许自然出框", flush=True)
     if not manifest and optimization_default("window_resume"):
         from vr360_resume import WindowCache, job_directory, runtime_signature
 
@@ -1002,6 +1012,7 @@ def render(work, key, eye, angle, rate, projection=None, *, live_projection=None
     geom = Geometry(
         *size, angle, spec.get("curvature", 0), spec.get("keep_center", False)
     )
+    geom.natural_framing = not h3 and opts.get("natural_framing", True)
     geom.backdrop = shot_backdrop(edges, rate, opts)
     temporal = None
     if opts.get("rife_enabled") and ltx25:

@@ -70,6 +70,13 @@ WEIGHT = "Best_FaceID_CharacterSheet_v1.0_LoRA.safetensors"
 
 
 def reference_prompt(opts, rear=False):
+    if opts.get("natural_framing", True):
+        view = "viewed from behind, facing away from the viewer" if rear else "in the original pose"
+        return (
+            f"ref_t2v: A 3D animated dancer {view} continues the same movement. "
+            "Use the reference for identity, hairstyle and clothing only where visible. "
+            + opts["prompt"]
+        )
     if rear:
         return (
             "ref_t2v: A single animated dancer viewed from behind, facing away from the viewer. The back of the head, hair, shoulders and outfit match the rear views in the reference. The dancer continues the original movement. "

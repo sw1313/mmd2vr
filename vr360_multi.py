@@ -462,6 +462,9 @@ class Guidance:
 
     def placements(self, geom, frame_id, upper_only=False):
         """Use the same donor, position, rotation and scale for RGB and depth."""
+        from vr360_framing import outside_reference, reference_coords
+
+        px, py = reference_coords(geom)
         for index, (_, alpha, anchor, unit, run, strength) in enumerate(self.guides):
             if upper_only and index not in self.upper_refs:
                 continue
@@ -470,17 +473,19 @@ class Guidance:
             x, y, size, angle = [
                 np.interp(frame_id, run[:, 0], run[:, k]) for k in range(1, 5)
             ]
+            if outside_reference(geom, x, y, size):
+                continue
             roi = (
-                (np.abs(geom.px - x) < size * 1.15)
-                & (np.abs(geom.py - y) < 2.0 * size)
+                (np.abs(px - x) < size * 1.15)
+                & (np.abs(py - y) < 2.0 * size)
                 & geom.invalid
             )
             rows, cols = np.where(roi)
             if not len(rows):
                 continue
             sl = np.s_[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
-            dx = (geom.px[sl] - x) * (unit / size)
-            dy = (geom.py[sl] - y) * (unit / size)
+            dx = (px[sl] - x) * (unit / size)
+            dy = (py[sl] - y) * (unit / size)
             cs, sn = np.cos(angle), np.sin(angle)
             mx = (cs * dx + sn * dy + anchor[0]).astype("f")
             my = (cs * dy - sn * dx + anchor[1]).astype("f")

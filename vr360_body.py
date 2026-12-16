@@ -9,6 +9,7 @@ from scipy.ndimage import gaussian_filter1d
 
 from vr360_multi import Person, proportions, target
 from vr360_portrait import Observation
+from vr360_framing import vertical_step
 
 
 def store_match(folder, shot, d, pl, person, x, y, k, poses, first, fps):
@@ -295,9 +296,7 @@ def raster(uid, geom, depth, body, entry, fit, center, near, front_depth, tick):
         edge = int(seam[col])
         sy = (Y[edge + 2, col] - Y[edge - 2, col]) * 360 / (4 * height)
         first = np.argmax(geom.id_rays[:edge, col, 2] > 0)
-        # Keep a continuous vertical scale at the seam, cap only to the
-        # available front-hemisphere height. Don't compress the head into the collar.
-        step = min(1 / max(sy, 0.1), 0.94 * (edge - first) / headroom)
+        step = vertical_step(sy, edge - first, headroom, getattr(geom, "natural_framing", False))
         scale_y = step * scale
         scale_x = min(
             1.12 * scale_y,

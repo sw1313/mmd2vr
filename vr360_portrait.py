@@ -350,7 +350,12 @@ class Guidance:
         if not self.targets[0, 0] <= frame_id < self.release:
             return False
         x, y, size, angle = [np.interp(frame_id, self.targets[:, 0], self.targets[:, i]) for i in range(1, 5)]
-        active = (abs(geom.px - x) < 2.15 * size) & (abs(geom.py - y) < 2.15 * size) & geom.invalid
+        from vr360_framing import outside_reference, reference_coords
+
+        px, py = reference_coords(geom)
+        if outside_reference(geom, x, y, size):
+            return False
+        active = (abs(px - x) < 2.15 * size) & (abs(py - y) < 2.15 * size) & geom.invalid
         row, col = np.where(active)
         if not row.size:
             return False
@@ -360,7 +365,7 @@ class Guidance:
         )
         proj[:, 2] += np.array([x, y]) - self.nose
         inverse = cv.invertAffineTransform(proj).astype("f")
-        px, py = geom.px[box], geom.py[box]
+        px, py = px[box], py[box]
         mx = px * inverse[0, 0] + py * inverse[0, 1] + inverse[0, 2]
         my = px * inverse[1, 0] + py * inverse[1, 1] + inverse[1, 2]
         u = min(1, max(0, (self.release - frame_id) / self.release_width))

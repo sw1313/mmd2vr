@@ -4,7 +4,7 @@
 
 ![四人舞台同一帧，左为原片，中右为官方 Union 和 SyFe 的左眼成片](docs/figures/syfe-view.png)
 
-[快速变焦头肩参考实测](docs/experiment-short-zoom.md) · [多人跨镜头参考实测](docs/experiment-multi-views.md) · [跨设备画面对照与显存实测](docs/experiment-reproducibility.md) · [多人参考、接缝和单卡调度实测](docs/experiment-multi-seam.md) · [成片对照](docs/benchmarks.md) · [历史实验图与取舍](docs/experiment-history.md)
+[人物比例与自然出框实测](docs/experiment-short-zoom.md) · [多人跨镜头参考实测](docs/experiment-multi-views.md) · [跨设备画面对照与显存实测](docs/experiment-reproducibility.md) · [多人参考、接缝和单卡调度实测](docs/experiment-multi-seam.md) · [成片对照](docs/benchmarks.md) · [历史实验图与取舍](docs/experiment-history.md)
 
 ## 功能
 
@@ -16,7 +16,7 @@
 - 内置 LTX 默认混合 step9000（80%）和 step7000（20%）。D4 在生成时约束原片坐标，逐眼视差延伸在合成时把接缝内侧的视差带到画外。两项可分别开关。
 - 「多人独立跟踪与姿态参考」默认开启，按人匹配服饰、关节和身体比例。质量档还会从其他镜头挑选同一人物的多视图参考，判断背向，在同一镜头的相邻窗口延续人物对应关系。匹配不清时跳过。[权重与开关](docs/models.md#人物和接缝参考)
 - 「按人物比例引导画外头肩与躯干」默认关闭。开启后，通过 Union 深度图引导出框上身的位置。单人取全身参考，多人按各自的轨迹处理。
-- 「快速变焦头肩参考」默认开启。遇到只有上身入镜的单人近景，按衣领和肩膀的比例向画外延伸。镜头太近时，头部可以自然留在视野外。[使用条件与实测](docs/experiment-short-zoom.md)
+- LTX 默认开启「保持人物比例，允许自然出框」。普通近景、变焦和多人镜头都按原片尺度延伸。画面只拍到上身时，扩画可以只接出肩颈。头顶、手和脚都可以留在视野外。[设置和成片对照](docs/experiment-short-zoom.md)
 - 「局部脸参考」默认开启，只引导位置与朝向可信的画外脸部。需要自动切分、原片参考掩码和 DWPose。多人镜头还需开启独立跟踪，逐人核对眼睛位置和脸部姿态。
 - 批量提交会检查已有成片，符合源文件、格式、时长和视场的结果会跳过。单片可主动重新提交。候选成片经解码校验后发布。
 - 「运行监控」和「任务队列」都可暂停或继续领取任务。停止后可将同一素材重新加入队列。
